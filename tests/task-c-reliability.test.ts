@@ -1,0 +1,714 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { createApiApp } from "../server.ts";
+import {
+  formatConversationForPrompt,
+  generateContextSuggestions,
+  MIN_RETRY_REMAINING_MS,
+  PER_ATTEMPT_TIMEOUT_MS,
+  RETRY_BACKOFF_MS,
+  selectTurnsForPrompt,
+  SuggestionServiceError,
+  TOTAL_SUGGESTION_BUDGET_MS,
+} from "../server/suggestionService.ts";
+import type {
+  ConversationContextSummary,
+  ConversationTurn,
+  SuggestionApiResponse,
+  SuggestionRequestPayload,
+} from "../src/types/suggestions.ts";
+import {
+  assessResponseOpportunity,
+  buildHistoryForSuggestionRequest,
+  inspectUtteranceForEvaluation,
+} from "../src/utils/transcriptProcessing.ts";
+
+function makeTurn(
+  index: number,
+  text: string,
+  role: "speaker" | "user" = "speaker",
+): ConversationTurn {
+  return {
+    turnKey: `${role}-${index}`,
+    role,
+    text,
+    timestamp: `12:00:${String(index).padStart(2, "0")}`,
+    isFinal: true,
+  };
+}
+
+function makeReadyApiResponse(turnKey: string): SuggestionApiResponse {
+  return {
+    opportunity: {
+      shouldSuggest: true,
+      reason: "Speaker asked a direct question.",
+    },
+    context: {
+      currentTopic: "Daily check-in",
+      summaryLine: "Speaker asked a question.",
+      discussionPoints: ["Speaker asked a question."],
+    },
+    suggestions: [
+      { id: `${turnKey}:cand:1`, rank: 1, text: "Yes, it went well.", intentLabel: "Confirm", relevanceScore: 0.9 },
+      { id: `${turnKey}:cand:2`, rank: 2, text: "It was okay, a bit busy.", intentLabel: "Qualify", relevanceScore: 0.85 },
+      { id: `${turnKey}:cand:3`, rank: 3, text: "Pretty good, how about yours?", intentLabel: "Reciprocate", relevanceScore: 0.8 },
+    ],
+  };
+}
+
+function makeSamplePayload(text = "Did you enjoy your time?"): SuggestionRequestPayload {
+  const turn = makeTurn(1, text);
+  return {
+    history: [turn],
+    latestFinalUtterance: turn,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cancellation tests
+// ---------------------------------------------------------------------------
+
+test("C.1.1 Client disconnect aborts server-side Gemini generation signal", async () => {
+  const originalKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-gemini-key";
+
+  let receivedSignal: AbortSignal | undefined;
+  let abortedPromiseResolved = false;
+
+  const app = createApiApp({
+    suggestionGenerator: async (_apiKey, payload, options) => {
+      receivedSignal = options?.signal;
+      return await new Promise<SuggestionApiResponse>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(makeReadyApiResponse(payload.latestFinalUtterance.turnKey));
+        }, 5000);
+
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            abortedPromiseResolved = true;
+            reject(
+              new SuggestionServiceError(
+                "GEMINI_REQUEST_CANCELLED",
+                499,
+                "The suggestion request was cancelled.",
+              ),
+            );
+          },
+          { once: true },
+        );
+      });
+    },
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const clientAbort = new AbortController();
+    setTimeout(() => clientAbort.abort(), 40);
+
+    await assert.rejects(
+      () =>
+        fetch(`http://127.0.0.1:${port}/api/suggestions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(makeSamplePayload()),
+          signal: clientAbort.signal,
+        }),
+      (err: unknown) => (err as { name?: string })?.name === "AbortError",
+    );
+
+    // Allow close event propagation on server socket
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.ok(receivedSignal, "suggestionGenerator must receive an AbortSignal");
+    assert.equal(receivedSignal.aborted, true, "Server signal must abort on client disconnect");
+    assert.equal(abortedPromiseResolved, true, "In-flight Gemini operation must abort on disconnect");
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+test("C.1.2 Internal attempt timeout aborts the underlying Gemini operation signal", async () => {
+  let attemptSignal: AbortSignal | undefined;
+  let observedAbort = false;
+
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        totalBudgetMs: 400,
+        perAttemptTimeoutMs: 60,
+        minRetryRemainingMs: 100,
+        retryBackoffMs: 10,
+        invokeAttempt: async (_payload, _timeoutMs, signal) => {
+          attemptSignal = signal;
+          return await new Promise<SuggestionApiResponse>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                observedAbort = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError && err.code === "GEMINI_TIMEOUT",
+  );
+
+  assert.ok(attemptSignal);
+  assert.equal(attemptSignal.aborted, true);
+  assert.equal(observedAbort, true);
+});
+
+test("C.1.3 Cancelled requests do not retry even on transient failures or during backoff", async () => {
+  // Case A: caller aborts while attempt 1 is in flight and rejects with 503
+  const controllerA = new AbortController();
+  let callsA = 0;
+
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        signal: controllerA.signal,
+        totalBudgetMs: 10000,
+        perAttemptTimeoutMs: 5000,
+        minRetryRemainingMs: 1000,
+        retryBackoffMs: 25,
+        invokeAttempt: async (_payload, _timeoutMs, signal) => {
+          callsA += 1;
+          controllerA.abort();
+          assert.equal(signal.aborted, true);
+          throw { status: 503, message: "UNAVAILABLE" };
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_REQUEST_CANCELLED",
+  );
+  assert.equal(callsA, 1, "Aborted request must never trigger a retry");
+
+  // Case B: caller aborts during retry backoff sleep after a fast 503
+  const controllerB = new AbortController();
+  let callsB = 0;
+  setTimeout(() => controllerB.abort(), 35);
+
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        signal: controllerB.signal,
+        totalBudgetMs: 10000,
+        perAttemptTimeoutMs: 5000,
+        minRetryRemainingMs: 1000,
+        retryBackoffMs: 200,
+        invokeAttempt: async () => {
+          callsB += 1;
+          throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_REQUEST_CANCELLED",
+  );
+  assert.equal(callsB, 1, "Request cancelled during backoff must not start attempt 2");
+});
+
+test("C.1.4 Completed requests are not accidentally aborted after body read or response finish", async () => {
+  const originalKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-gemini-key";
+
+  let observedSignal: AbortSignal | undefined;
+  let abortedDuringRun = false;
+
+  const app = createApiApp({
+    suggestionGenerator: async (_apiKey, payload, options) => {
+      observedSignal = options?.signal;
+      options?.signal?.addEventListener("abort", () => {
+        abortedDuringRun = true;
+      });
+      // Wait long enough that express.json() req 'close' has already fired
+      await new Promise((r) => setTimeout(r, 50));
+      return makeReadyApiResponse(payload.latestFinalUtterance.turnKey);
+    },
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${port}/api/suggestions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(makeSamplePayload()),
+    });
+
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as SuggestionApiResponse;
+    assert.equal(body.suggestions.length, 3);
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(observedSignal);
+    assert.equal(abortedDuringRun, false);
+    assert.equal(observedSignal.aborted, false);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+test("C.1.5 Multiple concurrent requests maintain independent cancellation signals", async () => {
+  const originalKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-gemini-key";
+
+  const signalsByTurn = new Map<string, AbortSignal>();
+
+  const app = createApiApp({
+    suggestionGenerator: async (_apiKey, payload, options) => {
+      const turnKey = payload.latestFinalUtterance.turnKey;
+      if (options?.signal) {
+        signalsByTurn.set(turnKey, options.signal);
+      }
+
+      return await new Promise<SuggestionApiResponse>((resolve, reject) => {
+        const delay = turnKey === "req-a" ? 400 : 120;
+        const timer = setTimeout(() => {
+          resolve(makeReadyApiResponse(turnKey));
+        }, delay);
+
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(
+              new SuggestionServiceError(
+                "GEMINI_REQUEST_CANCELLED",
+                499,
+                "Cancelled",
+              ),
+            );
+          },
+          { once: true },
+        );
+      });
+    },
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const abortA = new AbortController();
+    setTimeout(() => abortA.abort(), 30);
+
+    const payloadA: SuggestionRequestPayload = {
+      history: [],
+      latestFinalUtterance: { ...makeTurn(1, "First request?"), turnKey: "req-a" },
+    };
+    const payloadB: SuggestionRequestPayload = {
+      history: [],
+      latestFinalUtterance: { ...makeTurn(2, "Second request?"), turnKey: "req-b" },
+    };
+
+    const [resA, resB] = await Promise.allSettled([
+      fetch(`http://127.0.0.1:${port}/api/suggestions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payloadA),
+        signal: abortA.signal,
+      }),
+      fetch(`http://127.0.0.1:${port}/api/suggestions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payloadB),
+      }),
+    ]);
+
+    assert.equal(resA.status, "rejected");
+    assert.equal(resB.status, "fulfilled");
+    assert.equal(resB.value.status, 200);
+    assert.equal(signalsByTurn.get("req-a")?.aborted, true);
+    assert.equal(signalsByTurn.get("req-b")?.aborted, false);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Timeout allocation tests
+// ---------------------------------------------------------------------------
+
+test("C.2.1 Timeout constants match approved 12s / 8.5s / 3s / 250ms budget", () => {
+  assert.equal(TOTAL_SUGGESTION_BUDGET_MS, 12000);
+  assert.equal(PER_ATTEMPT_TIMEOUT_MS, 8500);
+  assert.equal(MIN_RETRY_REMAINING_MS, 3000);
+  assert.equal(RETRY_BACKOFF_MS, 250);
+});
+
+test("C.2.2 First attempt succeeds with 8.5s timeout allocation", async () => {
+  let seenTimeout = 0;
+  let attempts = 0;
+
+  const result = await generateContextSuggestions("dummy-key", makeSamplePayload(), {
+    invokeAttempt: async (payload, attemptTimeoutMs) => {
+      attempts += 1;
+      seenTimeout = attemptTimeoutMs;
+      return makeReadyApiResponse(payload.latestFinalUtterance.turnKey);
+    },
+  });
+
+  assert.equal(attempts, 1);
+  assert.equal(seenTimeout, 8500);
+  assert.equal(result.suggestions.length, 3);
+});
+
+test("C.2.3 Fast transient 503 retries after backoff when remaining budget >= MIN_RETRY_REMAINING_MS", async () => {
+  let attempts = 0;
+  const timestamps: number[] = [];
+
+  const result = await generateContextSuggestions("dummy-key", makeSamplePayload(), {
+    totalBudgetMs: 12000,
+    perAttemptTimeoutMs: 8500,
+    minRetryRemainingMs: 3000,
+    retryBackoffMs: 60,
+    invokeAttempt: async (payload) => {
+      attempts += 1;
+      timestamps.push(Date.now());
+      if (attempts === 1) {
+        throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+      }
+      return makeReadyApiResponse(payload.latestFinalUtterance.turnKey);
+    },
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(result.suggestions.length, 3);
+  assert.ok(timestamps[1] - timestamps[0] >= 50, "Retry must wait backoff before attempt 2");
+});
+
+test("C.2.4 Insufficient remaining budget (including backoff) or full attempt timeout prevents retry", async () => {
+  // Case A: fast failure, but remainingAfterAttempt - retryBackoffMs < minRetryRemainingMs
+  let callsA = 0;
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        totalBudgetMs: 320,
+        perAttemptTimeoutMs: 250,
+        minRetryRemainingMs: 260,
+        retryBackoffMs: 50,
+        invokeAttempt: async () => {
+          callsA += 1;
+          await new Promise((r) => setTimeout(r, 30));
+          // Remaining ~290ms, minus 50ms backoff = 240ms < 260ms
+          throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_SERVICE_UNAVAILABLE",
+  );
+  assert.equal(callsA, 1, "Must not retry when remaining budget minus backoff is below minRetryRemainingMs");
+
+  // Case B: attempt consumes its full attempt timeout even if larger total budget remains
+  let callsB = 0;
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        totalBudgetMs: 1000,
+        perAttemptTimeoutMs: 60,
+        minRetryRemainingMs: 100,
+        retryBackoffMs: 10,
+        invokeAttempt: async () => {
+          callsB += 1;
+          await new Promise((r) => setTimeout(r, 80));
+          throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError && err.code === "GEMINI_TIMEOUT",
+  );
+  assert.equal(callsB, 1, "Attempt that consumed its full timeout must not retry");
+});
+
+test("C.2.5 Total request duration stays bounded by totalBudgetMs across retry", async () => {
+  const budgetMs = 450;
+  const startedAt = Date.now();
+  let attempts = 0;
+
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        totalBudgetMs: budgetMs,
+        perAttemptTimeoutMs: 350,
+        minRetryRemainingMs: 120,
+        retryBackoffMs: 30,
+        invokeAttempt: async (_payload, _timeoutMs, signal) => {
+          attempts += 1;
+          if (attempts === 1) {
+            await new Promise((r) => setTimeout(r, 40));
+            throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+          }
+          // Attempt 2 hangs until bounded timeout aborts it at totalBudgetMs
+          return await new Promise<SuggestionApiResponse>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError && err.code === "GEMINI_TIMEOUT",
+  );
+
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(attempts, 2);
+  assert.ok(
+    elapsedMs <= budgetMs + 100,
+    `Expected total duration <= ${budgetMs + 100}ms, got ${elapsedMs}ms`,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. Context window & prompt deduplication tests
+// ---------------------------------------------------------------------------
+
+test("C.3.1 Retains 8 recent turns when summary exists and 14 turns when no summary exists", () => {
+  const turns18: ConversationTurn[] = Array.from({ length: 18 }, (_, i) =>
+    makeTurn(i + 1, `Utterance number ${i + 1}`, i % 4 === 3 ? "user" : "speaker"),
+  );
+  const emptySignatures = new Map<string, string>();
+
+  const withSummary = buildHistoryForSuggestionRequest(turns18, emptySignatures, {
+    hasContextSummary: true,
+  });
+  assert.equal(withSummary.length, 8);
+  assert.deepEqual(
+    withSummary.map((t) => t.turnKey),
+    turns18.slice(-8).map((t) => t.turnKey),
+  );
+
+  const withoutSummary = buildHistoryForSuggestionRequest(
+    turns18,
+    new Map(turns18.slice(0, 4).map((t) => [t.turnKey, t.text])),
+    { hasContextSummary: false },
+  );
+  assert.equal(withoutSummary.length, 14);
+  assert.deepEqual(
+    withoutSummary.map((t) => t.turnKey),
+    turns18.slice(-14).map((t) => t.turnKey),
+  );
+
+  // Server-side prompt selection also respects 8 vs 14 turns
+  const latest = turns18[turns18.length - 1];
+  assert.equal(selectTurnsForPrompt(turns18, latest, true).length, 8);
+  assert.equal(selectTurnsForPrompt(turns18, latest, false).length, 14);
+});
+
+test("C.3.2 Prompt avoids duplicating summary points & latest utterance while preserving chronology", () => {
+  const turns: ConversationTurn[] = [
+    makeTurn(1, "We talked about breakfast earlier."),
+    makeTurn(2, "Yeah."),
+    makeTurn(3, "Coffee, please.", "user"),
+    makeTurn(4, "Do you want to sit outside?"),
+  ];
+  const summary: ConversationContextSummary = {
+    currentTopic: "Breakfast and coffee",
+    summaryLine: "Speaker asked about seating after ordering coffee.",
+    discussionPoints: [
+      "Earlier planning about weekend schedule",
+      'Speaker noted: "Yeah."',
+      'User confirmed: "Coffee, please."',
+    ],
+  };
+
+  const promptText = formatConversationForPrompt(
+    turns,
+    turns[3],
+    undefined,
+    summary,
+  );
+
+  // Older non-duplicate point kept; turns already in raw 8-turn window not echoed as summary points
+  assert.match(promptText, /Earlier planning about weekend schedule/);
+  assert.doesNotMatch(promptText, /Speaker noted: "Yeah\."/);
+  assert.doesNotMatch(promptText, /User confirmed: "Coffee, please\."/);
+
+  // Latest utterance appears exactly once in the formatted prompt
+  const matches = promptText.match(/Do you want to sit outside\?/g) ?? [];
+  assert.equal(matches.length, 1);
+
+  // Chronology preserved oldest -> newest
+  const idx1 = promptText.indexOf("We talked about breakfast earlier.");
+  const idx2 = promptText.indexOf("Yeah.");
+  const idx3 = promptText.indexOf("Coffee, please.");
+  const idx4 = promptText.indexOf("Do you want to sit outside?");
+  assert.ok(idx1 < idx2 && idx2 < idx3 && idx3 < idx4);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Local acknowledgment filtering tests
+// ---------------------------------------------------------------------------
+
+test("C.4.1 Contractions tokenize as single lexical units", () => {
+  const inspected = inspectUtteranceForEvaluation("Yeah, I'm fine.");
+  assert.deepEqual(inspected.contentWords, ["yeah", "i'm", "fine"]);
+  assert.equal(inspected.isRoutineStatusReply, true);
+});
+
+test("C.4.2 Routine acknowledgments filter locally without open prompt, while questions and stories remain eligible", () => {
+  // "Yeah, I'm fine." -> no opportunity
+  const yeahFine = assessResponseOpportunity(makeTurn(1, "Yeah, I'm fine."), []);
+  assert.equal(yeahFine.shouldEvaluate, false);
+
+  // "I'm fine." -> no opportunity
+  const imFine = assessResponseOpportunity(makeTurn(2, "I'm fine."), []);
+  assert.equal(imFine.shouldEvaluate, false);
+
+  // "Doing good." and "Sounds good." -> no opportunity without open prompt
+  assert.equal(
+    assessResponseOpportunity(makeTurn(3, "Doing good."), []).shouldEvaluate,
+    false,
+  );
+  assert.equal(
+    assessResponseOpportunity(makeTurn(4, "Sounds good."), []).shouldEvaluate,
+    false,
+  );
+  // Question mark on "Sounds good?" still prompts evaluation
+  assert.equal(
+    assessResponseOpportunity(makeTurn(5, "Sounds good?"), []).shouldEvaluate,
+    true,
+  );
+
+  // "Not bad." -> no opportunity in an ordinary greeting exchange
+  assert.equal(
+    assessResponseOpportunity(makeTurn(6, "Not bad."), [
+      makeTurn(5, "How are you?"),
+    ]).shouldEvaluate,
+    false,
+  );
+  assert.equal(
+    assessResponseOpportunity(makeTurn(7, "Not bad."), [
+      makeTurn(6, "Hey, good morning."),
+    ]).shouldEvaluate,
+    false,
+  );
+
+  // "I'm fine, how are you?" -> evaluation retained
+  const fineHowAreYou = assessResponseOpportunity(
+    makeTurn(8, "I'm fine, how are you?"),
+    [],
+  );
+  assert.equal(fineHowAreYou.shouldEvaluate, true);
+
+  // Substantive personal story -> evaluation retained
+  const story = assessResponseOpportunity(
+    makeTurn(9, "So last week I went to my sister and we had breakfast."),
+    [],
+  );
+  assert.equal(story.shouldEvaluate, true);
+
+  const storyAfterAck = assessResponseOpportunity(
+    makeTurn(10, "Yeah, I'm fine, I actually went to the clinic this morning."),
+    [],
+  );
+  assert.equal(storyAfterAck.shouldEvaluate, true);
+
+  // New question -> evaluation retained
+  const newQuestion = assessResponseOpportunity(
+    makeTurn(11, "What did you do today?"),
+    [makeTurn(10, "Yeah, I'm fine.")],
+  );
+  assert.equal(newQuestion.shouldEvaluate, true);
+});
+
+test("C.4.3 Composite greeting inquiries suppress trailing status replies without suppressing reciprocal or substantive questions", () => {
+  // Composite greeting examples -> trailing routine status reply stays local
+  assert.equal(
+    assessResponseOpportunity(makeTurn(4, "Not bad."), [
+      makeTurn(1, "How are you?"),
+      makeTurn(2, "Yeah, I'm fine."),
+      makeTurn(3, "I'm fine. How are you?"),
+    ]).shouldEvaluate,
+    false,
+  );
+
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "I'm okay."), [
+      makeTurn(1, "Good, how about you?"),
+    ]).shouldEvaluate,
+    false,
+  );
+
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "Pretty good."), [
+      makeTurn(1, "Doing well. How are you?"),
+    ]).shouldEvaluate,
+    false,
+  );
+
+  // Existing behavior: "How are you?" -> "Yeah, I'm fine." stays local
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "Yeah, I'm fine."), [
+      makeTurn(1, "How are you?"),
+    ]).shouldEvaluate,
+    false,
+  );
+
+  // Reciprocal question turns themselves must still trigger evaluation
+  assert.equal(
+    assessResponseOpportunity(makeTurn(3, "I'm fine, how are you?"), [
+      makeTurn(1, "How are you?"),
+    ]).shouldEvaluate,
+    true,
+  );
+  assert.equal(
+    assessResponseOpportunity(makeTurn(1, "Good, how about you?"), [])
+      .shouldEvaluate,
+    true,
+  );
+
+  // Substantive questions containing "how are you" / "how about you" must NOT be classified as greetings
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "Not bad."), [
+      makeTurn(1, "How are you feeling after the surgery?"),
+    ]).shouldEvaluate,
+    true,
+  );
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "Not bad."), [
+      makeTurn(1, "I went to the hospital earlier, how are you?"),
+    ]).shouldEvaluate,
+    true,
+  );
+  assert.equal(
+    assessResponseOpportunity(makeTurn(2, "I'm okay."), [
+      makeTurn(1, "We should leave at five, how about you?"),
+    ]).shouldEvaluate,
+    true,
+  );
+});

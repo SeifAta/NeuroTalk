@@ -540,13 +540,91 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
       return;
     }
 
+    const requestAbortController = new AbortController();
+    let responseCompleted = false;
+
+    const cleanupDisconnectListeners = () => {
+      res.off("finish", onResponseFinish);
+      res.off("close", onResponseClose);
+      req.off("aborted", onRequestAborted);
+    };
+
+    const abortIfIncomplete = () => {
+      if (
+        responseCompleted ||
+        res.writableFinished ||
+        res.writableEnded ||
+        requestAbortController.signal.aborted
+      ) {
+        return;
+      }
+      requestAbortController.abort(new Error("Client disconnected"));
+    };
+
+    function onResponseFinish() {
+      responseCompleted = true;
+      cleanupDisconnectListeners();
+    }
+
+    function onResponseClose() {
+      abortIfIncomplete();
+      cleanupDisconnectListeners();
+    }
+
+    function onRequestAborted() {
+      abortIfIncomplete();
+      cleanupDisconnectListeners();
+    }
+
+    res.once("finish", onResponseFinish);
+    res.once("close", onResponseClose);
+    req.once("aborted", onRequestAborted);
+
+    if (res.destroyed || req.destroyed) {
+      abortIfIncomplete();
+      cleanupDisconnectListeners();
+      return;
+    }
+
     try {
       const result = await suggestionGenerator(
         geminiApiKey,
         validation.value,
+        { signal: requestAbortController.signal },
       );
+
+      if (
+        requestAbortController.signal.aborted ||
+        res.destroyed ||
+        res.writableEnded
+      ) {
+        return;
+      }
+
+      responseCompleted = true;
+      cleanupDisconnectListeners();
       res.json(result);
     } catch (error) {
+      if (
+        requestAbortController.signal.aborted ||
+        (error instanceof SuggestionServiceError &&
+          error.code === "GEMINI_REQUEST_CANCELLED")
+      ) {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          responseCompleted = true;
+          cleanupDisconnectListeners();
+          res.status(499).json({
+            error: "The suggestion request was cancelled.",
+            code: "GEMINI_REQUEST_CANCELLED",
+          });
+        }
+        return;
+      }
+
+      if (res.headersSent || res.writableEnded || res.destroyed) {
+        return;
+      }
+
       if (error instanceof SuggestionServiceError) {
         const responseStatus = toProxySafeSuggestionErrorStatus(error.status);
         console.error("[POST /api/suggestions]", {
@@ -555,6 +633,8 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
           responseStatus,
           message: error.message,
         });
+        responseCompleted = true;
+        cleanupDisconnectListeners();
         res.status(responseStatus).json({
           error: error.message,
           code: error.code,
@@ -572,10 +652,14 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
         responseStatus,
         errorName: error instanceof Error ? error.name : typeof error,
       });
+      responseCompleted = true;
+      cleanupDisconnectListeners();
       res.status(responseStatus).json({
         error: classified.userMessage,
         code: classified.code,
       });
+    } finally {
+      cleanupDisconnectListeners();
     }
   });
 

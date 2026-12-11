@@ -597,6 +597,7 @@ export function useResponseSuggestions({
     const historyForRequest = buildHistoryForSuggestionRequest(
       allFinalTurnsRef.current,
       summarizedTurnSignaturesRef.current,
+      { hasContextSummary: Boolean(contextSummaryRef.current) },
     );
     void requestSuggestions(historyForRequest, latestFinalTurn, false);
   }, [utterances, requestSuggestions]);
@@ -686,6 +687,7 @@ export function useResponseSuggestions({
     const historyForRequest = buildHistoryForSuggestionRequest(
       currentFinalTurns,
       summarizedTurnSignaturesRef.current,
+      { hasContextSummary: Boolean(contextSummaryRef.current) },
     );
     void requestSuggestions(historyForRequest, latestSpeakerTurn, true);
   }, [requestSuggestions]);

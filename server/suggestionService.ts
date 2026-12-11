@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 import type {
   ConversationContextSummary,
   ConversationTurn,
@@ -8,12 +8,14 @@ import type {
   SuggestionRequestPayload,
 } from "../src/types/suggestions.ts";
 
-const GEMINI_MODEL = "gemini-3.5-flash-lite";
-const TOTAL_SUGGESTION_BUDGET_MS = 12000;
-const PER_ATTEMPT_TIMEOUT_MS = 7500;
-const MIN_RETRY_REMAINING_MS = 3500;
-const RETRY_BACKOFF_MS = 250;
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const TOTAL_SUGGESTION_BUDGET_MS = 12000;
+export const PER_ATTEMPT_TIMEOUT_MS = 8500;
+export const MIN_RETRY_REMAINING_MS = 3000;
+export const RETRY_BACKOFF_MS = 250;
 const REQUIRED_CANDIDATE_COUNT = 3;
+const MAX_SUMMARY_HISTORY_TURNS = 8;
+const MAX_NO_SUMMARY_HISTORY_TURNS = 14;
 
 export type SuggestionServiceErrorCode =
   | "GEMINI_AUTH_FAILED"
@@ -24,6 +26,7 @@ export type SuggestionServiceErrorCode =
   | "GEMINI_INCOMPLETE_CANDIDATES"
   | "GEMINI_NETWORK_ERROR"
   | "GEMINI_TIMEOUT"
+  | "GEMINI_REQUEST_CANCELLED"
   | "GEMINI_SUGGESTION_FAILED";
 
 export class SuggestionServiceError extends Error {
@@ -112,10 +115,6 @@ function logSuggestionFailure(
   });
 }
 
-/**
- * Logically isolated Stage 1 evaluator: parses and validates the
- * response-opportunity detection output separately from candidates.
- */
 function normalizeOpportunityDecision(
   raw: RawGeminiOutput["opportunity"],
   forceSuggest: boolean,
@@ -144,9 +143,6 @@ function normalizeOpportunityDecision(
   };
 }
 
-/**
- * Normalizes the compact context summary maintained alongside rolling history.
- */
 function normalizeContextSummary(
   raw: RawGeminiOutput["context"],
   previous?: ConversationContextSummary | null,
@@ -175,11 +171,6 @@ function normalizeContextSummary(
   };
 }
 
-/**
- * Logically isolated Stage 2 validator/ranker: validates fields, removes
- * duplicates, sorts by contextual relevance, and enforces exactly 3 candidates
- * when an opportunity exists (or 0 when not).
- */
 function validateAndRankCandidates(
   rawCandidates: unknown,
   turnKey: string,
@@ -225,7 +216,6 @@ function validateAndRankCandidates(
     });
   }
 
-  // Sort by contextual relevance descending, then deduplicate exact/trivial matches.
   parsed.sort((a, b) => b.relevanceScore - a.relevanceScore);
 
   const seen = new Set<string>();
@@ -252,22 +242,84 @@ function validateAndRankCandidates(
   return unique;
 }
 
-function formatConversationForPrompt(
+function extractQuotedTextFromSummaryPoint(point: string): string {
+  const match = point.match(/"([^"]+)"/);
+  return match ? match[1].replace(/…$/, "").trim().toLowerCase() : "";
+}
+
+function isPointDuplicatedInTurns(
+  point: string,
+  turns: ConversationTurn[],
+): boolean {
+  const quoted = extractQuotedTextFromSummaryPoint(point);
+  const normalizedPoint = point.trim().toLowerCase();
+
+  return turns.some((turn) => {
+    const normalizedTurn = turn.text.trim().toLowerCase();
+    if (!normalizedTurn) return false;
+    if (quoted && normalizedTurn.startsWith(quoted)) return true;
+    return normalizedPoint === normalizedTurn;
+  });
+}
+
+export function selectTurnsForPrompt(
+  history: ConversationTurn[],
+  latestFinalUtterance: ConversationTurn,
+  hasContextSummary: boolean,
+): ConversationTurn[] {
+  const maxTurns = hasContextSummary
+    ? MAX_SUMMARY_HISTORY_TURNS
+    : MAX_NO_SUMMARY_HISTORY_TURNS;
+
+  const combined = [...history];
+  const alreadyContainsLatest = combined.some(
+    (t) => t.turnKey === latestFinalUtterance.turnKey && t.isFinal,
+  );
+  if (!alreadyContainsLatest) {
+    combined.push(latestFinalUtterance);
+  }
+
+  if (combined.length <= maxTurns) {
+    return combined;
+  }
+
+  const sliced = combined.slice(-maxTurns);
+  const hasLatestInSlice = sliced.some(
+    (t) => t.turnKey === latestFinalUtterance.turnKey,
+  );
+  if (hasLatestInSlice) {
+    return sliced;
+  }
+
+  // Ensure latestFinalUtterance stays included while honoring the maxTurns cap.
+  return [...combined.slice(-(maxTurns - 1)), latestFinalUtterance];
+}
+
+export function formatConversationForPrompt(
   history: ConversationTurn[],
   latestFinalUtterance: ConversationTurn,
   activePartialText?: string,
   previousContextSummary?: ConversationContextSummary | null,
 ): string {
+  const hasSummary = Boolean(previousContextSummary);
+  const selectedTurns = selectTurnsForPrompt(
+    history,
+    latestFinalUtterance,
+    hasSummary,
+  );
   const sections: string[] = [];
 
   if (previousContextSummary) {
+    const nonDuplicatePoints = previousContextSummary.discussionPoints.filter(
+      (point) => !isPointDuplicatedInTurns(point, selectedTurns),
+    );
     sections.push(
       [
-        "Prior compact context summary:",
-        `- Topic: ${previousContextSummary.currentTopic}`,
-        `- Summary: ${previousContextSummary.summaryLine}`,
-        previousContextSummary.discussionPoints.length > 0
-          ? `- Key points: ${previousContextSummary.discussionPoints.join(" | ")}`
+        "Prior summary:",
+        `Topic: ${previousContextSummary.currentTopic}`,
+        `Summary: ${previousContextSummary.summaryLine}`,
+        nonDuplicatePoints.length > 0
+          ? `Key points: ${nonDuplicatePoints.join(" | ")}`
           : null,
       ]
         .filter(Boolean)
@@ -275,37 +327,19 @@ function formatConversationForPrompt(
     );
   }
 
-  const lines = history.map((turn) => {
-    const speakerLabel =
-      turn.role === "user"
-        ? "User (explicitly confirmed reply)"
-        : "Other speaker";
-    const statusTag = turn.isFinal ? "final" : "live partial";
-    return `[${turn.timestamp}] ${speakerLabel} (${statusTag}): ${turn.text}`;
+  const lines = selectedTurns.map((turn) => {
+    const speakerLabel = turn.role === "user" ? "User (confirmed)" : "Speaker";
+    const isLatest = turn.turnKey === latestFinalUtterance.turnKey;
+    const tag = isLatest ? "latest final" : "final";
+    return `[${turn.timestamp}] ${speakerLabel} (${tag}): ${turn.text}`;
   });
-
-  const alreadyContainsLatest = history.some(
-    (t) => t.turnKey === latestFinalUtterance.turnKey && t.isFinal,
-  );
-
-  if (!alreadyContainsLatest) {
-    lines.push(
-      `[${latestFinalUtterance.timestamp}] Other speaker (final): ${latestFinalUtterance.text}`,
-    );
-  }
 
   const trimmedPartial = activePartialText?.trim();
   if (trimmedPartial) {
-    lines.push(
-      `[Live developing partial — speaker may still be talking]: ${trimmedPartial}`,
-    );
+    lines.push(`[Live partial — speaker continuing]: ${trimmedPartial}`);
   }
 
-  sections.push(
-    ["Rolling conversation transcript (oldest to newest):", ...lines].join(
-      "\n",
-    ),
-  );
+  sections.push(["Transcript (oldest to newest):", ...lines].join("\n"));
 
   return sections.join("\n\n");
 }
@@ -348,12 +382,6 @@ function extractJsonPayload(rawText: string): RawGeminiOutput {
   return parsed as RawGeminiOutput;
 }
 
-/**
- * Pure parser/normalizer for raw Gemini JSON text. Ensures a valid
- * `shouldSuggest: false` decision ALWAYS yields an empty suggestions array
- * regardless of spurious candidate items, while throwing explicit errors on
- * malformed or incomplete `shouldSuggest: true` output.
- */
 export function parseAndNormalizeGeminiSuggestionText(
   rawText: string,
   turnKey: string,
@@ -482,32 +510,126 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
   );
 }
 
-async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+function createCancelledError(): SuggestionServiceError {
+  return new SuggestionServiceError(
+    "GEMINI_REQUEST_CANCELLED",
+    499,
+    "The suggestion request was cancelled.",
+  );
+}
+
+function createTimeoutError(): SuggestionServiceError {
+  return new SuggestionServiceError(
+    "GEMINI_TIMEOUT",
+    504,
+    "The suggestion request timed out. Please try again.",
+  );
+}
+
+async function runWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  // Prevent Node.js unhandledRejection if `promise` rejects after abort wins the race.
+  promise.catch(() => {});
+
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            new SuggestionServiceError(
-              "GEMINI_TIMEOUT",
-              504,
-              "The suggestion request timed out. Please try again.",
-            ),
-          );
-        }, timeoutMs);
+        onAbort = () => {
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
+
+async function sleepWithAbort(
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (delayMs <= 0) {
+    if (signal?.aborted) {
+      throw createCancelledError();
+    }
+    return;
+  }
+
+  if (signal?.aborted) {
+    throw createCancelledError();
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      reject(createCancelledError());
+    };
+
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const SUGGESTION_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    opportunity: {
+      type: Type.OBJECT,
+      properties: {
+        shouldSuggest: { type: Type.BOOLEAN },
+        reason: { type: Type.STRING },
+      },
+      required: ["shouldSuggest", "reason"],
+    },
+    context: {
+      type: Type.OBJECT,
+      properties: {
+        currentTopic: { type: Type.STRING },
+        summaryLine: { type: Type.STRING },
+        discussionPoints: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+      },
+      required: ["currentTopic", "summaryLine", "discussionPoints"],
+    },
+    candidates: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          text: { type: Type.STRING },
+          intentLabel: { type: Type.STRING },
+          relevanceScore: { type: Type.NUMBER },
+        },
+        required: ["text", "intentLabel", "relevanceScore"],
+      },
+    },
+  },
+  required: ["opportunity", "context", "candidates"],
+} as const;
 
 async function invokeGeminiOnce(
   ai: GoogleGenAI,
   payload: SuggestionRequestPayload,
-  attemptTimeoutMs: number,
+  _attemptTimeoutMs: number,
+  abortSignal: AbortSignal,
 ): Promise<SuggestionApiResponse> {
   const transcriptBlock = formatConversationForPrompt(
     payload.history,
@@ -517,119 +639,39 @@ async function invokeGeminiOnce(
   );
 
   const systemInstruction = [
-    "You are NeuroTalk, a context-aware assistive communication engine helping someone with speech difficulties participate in a live English conversation.",
-    "Preserve natural speech disfluencies and short acknowledgments ('yeah', 'okay', 'well', 'you know') in context when understanding what the speaker meant.",
+    "You are NeuroTalk, an assistive English communication engine helping someone with speech difficulties participate in live conversation.",
+    "Preserve natural fillers and short acknowledgments when interpreting context.",
     "",
-    "Perform two logically distinct steps in one response:",
-    "STEP 1 — Evolving Context & Response-Opportunity Detection:",
-    "- Maintain a compact context summary: currentTopic (2-6 words), summaryLine (one brief factual sentence summarizing the conversation so far), and up to 3 discussionPoints grounded strictly in the transcript.",
+    "STEP 1 — Context & Opportunity:",
+    "- Update context: currentTopic (2-6 words), summaryLine (1 brief factual sentence), and up to 3 transcript-grounded discussionPoints.",
     payload.forceSuggest
-      ? "- The user explicitly asked for suggestions right now: set opportunity.shouldSuggest = true and explain the conversational opening."
+      ? "- User requested replies now: set opportunity.shouldSuggest = true with a 1-sentence reason."
       : [
-          "- Evaluate the full evolving conversation rather than treating every utterance in isolation.",
-          "- Set opportunity.shouldSuggest = true ONLY when a meaningful conversational response opportunity currently exists (e.g., an active direct question, proposal, request, clear turn handoff, or an acknowledgment responding to an active open prompt).",
-          "- SELF-ANSWERED QUESTIONS: If the same speaker asks a question and then answers or resolves it themselves in the immediately following utterance (e.g., asking 'What are you doing today in the hospital?' and then saying 'Yeah, I'm waiting for the results.'), treat that follow-up as resolving their own turn and set opportunity.shouldSuggest = false unless it explicitly invites a reply from the user.",
-          "- TOPIC SHIFTS & UNANSWERED QUESTIONS: If the speaker asked an earlier question, received no answer, and has now shifted to an unrelated topic or ongoing story without returning to that question or inviting a reply, treat the earlier question as superseded and set opportunity.shouldSuggest = false unless the new utterance itself clearly invites a response.",
-          "- SHORT ACKNOWLEDGMENTS: For brief turns like 'Yeah', 'Right', 'Okay', or 'Sure', check whether they respond to an active open question/proposal or keep the floor open for the user; if they are only casual backchannels after a statement or after a topic shift with no open prompt, set opportunity.shouldSuggest = false.",
-          "- Set opportunity.shouldSuggest = false if the speaker is still mid-thought, narrating casually without inviting a reply, or giving an isolated backchannel.",
+          "- Evaluate the full conversation, not isolated lines.",
+          "- opportunity.shouldSuggest = true ONLY for an active direct question, proposal, request, clear turn handoff, or acknowledgment to an open prompt.",
+          "- Self-answered questions (speaker asks then answers themselves), topic shifts past an unanswered question, mid-thought narration, or casual backchannels without an open prompt => shouldSuggest = false.",
         ].join("\n"),
     "",
-    "STEP 2 — Contextually Appropriate Candidate Generation:",
-    "- If opportunity.shouldSuggest is false, you MUST return candidates = [].",
-    "- If opportunity.shouldSuggest is true, generate 4 distinct, natural spoken-English sentence-only candidate responses (so deduplication reliably yields 3 distinct options).",
-    "- DO NOT force candidates into fixed templates or rigid categories. Choose responses that genuinely fit this exact conversational moment while maintaining meaningful diversity (for example: varied stances, helpful follow-ups, clarifications, or natural ways to move the conversation forward).",
-    "- Give each candidate a short 1-3 word intentLabel describing what it naturally does in this moment (e.g., 'Agree', 'Ask timing', 'Offer alternative', 'Clarify detail', 'Defer politely').",
-    "- STRICT NON-INVENTION RULE: Never fabricate the user's personal preferences, emotions, memories, schedules, names, or personal facts, and never invent user intentions not grounded in the transcript. Use neutral, realistic, or clarifying phrasings when details are unknown.",
-    "- Keep each candidate 1-2 concise plain-text sentences with no quotes or bullet markers.",
+    "STEP 2 — Candidates:",
+    "- If shouldSuggest is false, return candidates = [].",
+    "- If shouldSuggest is true, return 4 distinct, natural spoken-English sentence-only replies (no quotes/bullets, 1-2 sentences each) with a 1-3 word intentLabel and relevanceScore (0.0-1.0).",
+    "- Keep options diverse and tailored to this exact moment (no rigid templates). NEVER invent user preferences, emotions, memories, schedules, names, or facts not in the transcript.",
   ].join("\n");
 
-  const prompt = [
-    transcriptBlock,
-    "",
-    `Latest finalized speaker utterance: "${payload.latestFinalUtterance.text}"`,
-    "Evaluate Step 1 (evolving context + opportunity decision) and, only if shouldSuggest is true, Step 2 (diverse contextually fitting candidates; otherwise candidates: []).",
-  ].join("\n");
+  const prompt = `${transcriptBlock}\n\nEvaluate the latest finalized speaker turn.`;
 
-  const response = await runWithTimeout(
+  const response = await runWithAbortSignal(
     ai.models.generateContent({
       model: GEMINI_MODEL,
       contents: prompt,
       config: {
         systemInstruction,
         responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            opportunity: {
-              type: Type.OBJECT,
-              description: "Stage 1: Logical response-opportunity decision.",
-              properties: {
-                shouldSuggest: {
-                  type: Type.BOOLEAN,
-                  description:
-                    "True only if a meaningful conversational response opportunity currently exists.",
-                },
-                reason: {
-                  type: Type.STRING,
-                  description:
-                    "One concise plain-English sentence explaining the opportunity decision.",
-                },
-              },
-              required: ["shouldSuggest", "reason"],
-            },
-            context: {
-              type: Type.OBJECT,
-              description: "Compact rolling context summary.",
-              properties: {
-                currentTopic: {
-                  type: Type.STRING,
-                  description: "Concise 2-6 word summary of the current topic.",
-                },
-                summaryLine: {
-                  type: Type.STRING,
-                  description:
-                    "One concise factual sentence summarizing the conversation state.",
-                },
-                discussionPoints: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description:
-                    "Up to 3 brief factual points grounded in the transcript.",
-                },
-              },
-              required: ["currentTopic", "summaryLine", "discussionPoints"],
-            },
-            candidates: {
-              type: Type.ARRAY,
-              description:
-                "Stage 2: Empty array when opportunity.shouldSuggest is false; otherwise 4 diverse, contextually appropriate sentence-only responses.",
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  text: {
-                    type: Type.STRING,
-                    description:
-                      "1-2 natural spoken English sentences with zero invented personal facts.",
-                  },
-                  intentLabel: {
-                    type: Type.STRING,
-                    description:
-                      "Concise 1-3 word description of the candidate's conversational role.",
-                  },
-                  relevanceScore: {
-                    type: Type.NUMBER,
-                    description: "Contextual relevance score from 0.0 to 1.0.",
-                  },
-                },
-                required: ["text", "intentLabel", "relevanceScore"],
-              },
-            },
-          },
-          required: ["opportunity", "context", "candidates"],
-        },
+        responseSchema: SUGGESTION_RESPONSE_SCHEMA,
+        abortSignal,
       },
     }),
-    attemptTimeoutMs,
+    abortSignal,
   );
 
   const rawText = response.text ?? "";
@@ -644,12 +686,15 @@ async function invokeGeminiOnce(
 }
 
 export interface GenerateSuggestionsOptions {
+  signal?: AbortSignal;
   totalBudgetMs?: number;
   perAttemptTimeoutMs?: number;
+  minRetryRemainingMs?: number;
   retryBackoffMs?: number;
   invokeAttempt?: (
     payload: SuggestionRequestPayload,
     attemptTimeoutMs: number,
+    signal: AbortSignal,
   ) => Promise<SuggestionApiResponse>;
 }
 
@@ -658,6 +703,11 @@ export async function generateContextSuggestions(
   payload: SuggestionRequestPayload,
   options?: GenerateSuggestionsOptions,
 ): Promise<SuggestionApiResponse> {
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) {
+    throw createCancelledError();
+  }
+
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -670,45 +720,78 @@ export async function generateContextSuggestions(
   const totalBudgetMs = options?.totalBudgetMs ?? TOTAL_SUGGESTION_BUDGET_MS;
   const perAttemptTimeoutMs =
     options?.perAttemptTimeoutMs ?? PER_ATTEMPT_TIMEOUT_MS;
+  const minRetryRemainingMs =
+    options?.minRetryRemainingMs ?? MIN_RETRY_REMAINING_MS;
   const retryBackoffMs = options?.retryBackoffMs ?? RETRY_BACKOFF_MS;
   const runAttempt =
     options?.invokeAttempt ??
-    ((reqPayload: SuggestionRequestPayload, timeoutMs: number) =>
-      invokeGeminiOnce(ai, reqPayload, timeoutMs));
+    ((
+      reqPayload: SuggestionRequestPayload,
+      timeoutMs: number,
+      signal: AbortSignal,
+    ) => invokeGeminiOnce(ai, reqPayload, timeoutMs, signal));
 
   const deadline = Date.now() + totalBudgetMs;
   const maxAttempts = 2;
   let lastError: SuggestionServiceError | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (callerSignal?.aborted) {
+      throw createCancelledError();
+    }
+
     const remainingBeforeAttempt = deadline - Date.now();
     if (remainingBeforeAttempt <= 0) {
-      throw (
-        lastError ??
-        new SuggestionServiceError(
-          "GEMINI_TIMEOUT",
-          504,
-          "The suggestion request timed out. Please try again.",
-        )
-      );
+      throw lastError ?? createTimeoutError();
     }
 
     const attemptTimeoutMs = Math.min(
       perAttemptTimeoutMs,
       remainingBeforeAttempt,
     );
+    const attemptController = new AbortController();
+    let attemptTimedOut = false;
 
+    const timeoutTimer = setTimeout(() => {
+      attemptTimedOut = true;
+      attemptController.abort(createTimeoutError());
+    }, attemptTimeoutMs);
+
+    const onCallerAbort = () => {
+      attemptController.abort(createCancelledError());
+    };
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    const attemptStartedAt = Date.now();
     try {
-      return await runAttempt(payload, attemptTimeoutMs);
+      const result = await runWithAbortSignal(
+        runAttempt(payload, attemptTimeoutMs, attemptController.signal),
+        attemptController.signal,
+      );
+      return result;
     } catch (err) {
-      const mapped = mapProviderException(err);
+      if (callerSignal?.aborted) {
+        const cancelled = createCancelledError();
+        logSuggestionFailure("invokeGeminiOnce", attempt, cancelled, err);
+        throw cancelled;
+      }
+
+      const attemptElapsedMs = Date.now() - attemptStartedAt;
+      const mapped = attemptTimedOut
+        ? createTimeoutError()
+        : mapProviderException(err);
       lastError = mapped;
       logSuggestionFailure("invokeGeminiOnce", attempt, mapped, err);
 
       const remainingAfterAttempt = deadline - Date.now();
+      const consumedFullAttemptTimeout =
+        attemptTimedOut || attemptElapsedMs >= attemptTimeoutMs;
+      const budgetAfterBackoff = remainingAfterAttempt - retryBackoffMs;
+
       const isRetryable =
         attempt < maxAttempts &&
-        remainingAfterAttempt >= MIN_RETRY_REMAINING_MS + retryBackoffMs &&
+        !consumedFullAttemptTimeout &&
+        budgetAfterBackoff >= minRetryRemainingMs &&
         (mapped.code === "GEMINI_EMPTY_RESPONSE" ||
           mapped.code === "GEMINI_MALFORMED_RESPONSE" ||
           mapped.code === "GEMINI_INCOMPLETE_CANDIDATES" ||
@@ -719,9 +802,10 @@ export async function generateContextSuggestions(
         throw mapped;
       }
 
-      if (retryBackoffMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, retryBackoffMs));
-      }
+      await sleepWithAbort(retryBackoffMs, callerSignal);
+    } finally {
+      clearTimeout(timeoutTimer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
     }
   }
 
@@ -734,3 +818,4 @@ export async function generateContextSuggestions(
     )
   );
 }
+
