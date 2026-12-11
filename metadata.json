@@ -1,0 +1,6 @@
+{
+  "name": "NeuroTalk",
+  "description": "An accessibility-focused communication assistant providing real-time English speech transcription.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

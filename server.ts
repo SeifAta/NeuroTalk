@@ -1,0 +1,652 @@
+import "dotenv/config";
+import express from "express";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AssemblyAI } from "assemblyai";
+import {
+  generateContextSuggestions,
+  SuggestionServiceError,
+} from "./server/suggestionService.ts";
+import { SERVER_BOOT_ID, SERVER_STARTED_AT } from "./server/versionInfo.ts";
+import type {
+  ConversationContextSummary,
+  ConversationTurn,
+  SuggestionRequestPayload,
+} from "./src/types/suggestions.ts";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const TOKEN_TTL_SECONDS = 60;
+const MAX_SESSION_DURATION_SECONDS = 3600;
+
+function classifyAssemblyAIError(message: string): {
+  status: number;
+  code: string;
+  userMessage: string;
+} {
+  const normalized = message.toLowerCase();
+  if (
+    normalized.includes("unauthorized") ||
+    normalized.includes("invalid api key") ||
+    normalized.includes("authentication") ||
+    normalized.includes("401") ||
+    normalized.includes("403")
+  ) {
+    return {
+      status: 401,
+      code: "AUTH_FAILED",
+      userMessage:
+        "AssemblyAI rejected the server API key. Verify that ASSEMBLYAI_API_KEY is valid.",
+    };
+  }
+
+  if (
+    normalized.includes("insufficient funds") ||
+    normalized.includes("credit card") ||
+    normalized.includes("free tier")
+  ) {
+    return {
+      status: 402,
+      code: "BILLING_REQUIRED",
+      userMessage: message,
+    };
+  }
+
+  return {
+    status: 502,
+    code: "TOKEN_GENERATION_FAILED",
+    userMessage:
+      "Unable to generate a temporary transcription token from AssemblyAI.",
+  };
+}
+
+function classifyGeminiError(message: string): {
+  status: number;
+  code: string;
+  userMessage: string;
+} {
+  const normalized = message.toLowerCase();
+  if (
+    normalized.includes("api_key_invalid") ||
+    normalized.includes("permission_denied") ||
+    normalized.includes("api key") ||
+    normalized.includes("401") ||
+    normalized.includes("403")
+  ) {
+    return {
+      status: 401,
+      code: "GEMINI_AUTH_FAILED",
+      userMessage:
+        "Gemini API authentication failed. Verify GEMINI_API_KEY in Settings > Secrets.",
+    };
+  }
+
+  if (
+    normalized.includes("resource_exhausted") ||
+    normalized.includes("429") ||
+    normalized.includes("quota")
+  ) {
+    return {
+      status: 429,
+      code: "GEMINI_RATE_LIMITED",
+      userMessage:
+        "Gemini suggestion quota was temporarily exceeded. Please wait a moment and try again.",
+    };
+  }
+
+  return {
+    status: 502,
+    code: "GEMINI_SUGGESTION_FAILED",
+    userMessage: "Unable to generate response suggestions right now.",
+  };
+}
+
+const MAX_TURN_KEY_LENGTH = 160;
+const MAX_TURN_TEXT_LENGTH = 2000;
+const MAX_TIMESTAMP_LENGTH = 40;
+const MAX_HISTORY_TURNS = 24;
+const MAX_ACTIVE_PARTIAL_LENGTH = 1000;
+const MAX_TOPIC_LENGTH = 120;
+const MAX_SUMMARY_LINE_LENGTH = 400;
+const MAX_DISCUSSION_POINTS = 5;
+const MAX_DISCUSSION_POINT_LENGTH = 240;
+
+type ValidationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: number; code: string; error: string };
+
+function validateContextSummaryStrict(
+  raw: unknown,
+): ValidationResult<ConversationContextSummary | null> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "previousContextSummary must be a JSON object when provided.",
+    };
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.currentTopic !== "string" ||
+    !candidate.currentTopic.trim()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "previousContextSummary.currentTopic must be a non-empty string.",
+    };
+  }
+
+  const currentTopic = candidate.currentTopic.trim();
+  if (currentTopic.length > MAX_TOPIC_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `previousContextSummary.currentTopic exceeds ${MAX_TOPIC_LENGTH} characters.`,
+    };
+  }
+
+  if (
+    candidate.summaryLine !== undefined &&
+    typeof candidate.summaryLine !== "string"
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "previousContextSummary.summaryLine must be a string.",
+    };
+  }
+
+  const summaryLine =
+    typeof candidate.summaryLine === "string" && candidate.summaryLine.trim()
+      ? candidate.summaryLine.trim()
+      : currentTopic;
+
+  if (summaryLine.length > MAX_SUMMARY_LINE_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `previousContextSummary.summaryLine exceeds ${MAX_SUMMARY_LINE_LENGTH} characters.`,
+    };
+  }
+
+  let discussionPoints: string[] = [];
+  if (candidate.discussionPoints !== undefined) {
+    if (!Array.isArray(candidate.discussionPoints)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: "previousContextSummary.discussionPoints must be an array.",
+      };
+    }
+
+    if (candidate.discussionPoints.length > MAX_DISCUSSION_POINTS) {
+      return {
+        ok: false,
+        status: 400,
+        code: "PAYLOAD_TOO_LARGE",
+        error: `previousContextSummary.discussionPoints exceeds ${MAX_DISCUSSION_POINTS} items.`,
+      };
+    }
+
+    for (const point of candidate.discussionPoints) {
+      if (typeof point !== "string" || !point.trim()) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_PAYLOAD",
+          error:
+            "Each item in previousContextSummary.discussionPoints must be a non-empty string.",
+        };
+      }
+      const trimmedPoint = point.trim();
+      if (trimmedPoint.length > MAX_DISCUSSION_POINT_LENGTH) {
+        return {
+          ok: false,
+          status: 400,
+          code: "PAYLOAD_TOO_LARGE",
+          error: `Each discussion point must be at most ${MAX_DISCUSSION_POINT_LENGTH} characters.`,
+        };
+      }
+      discussionPoints.push(trimmedPoint);
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      currentTopic,
+      summaryLine,
+      discussionPoints,
+    },
+  };
+}
+
+function validateTurnStrict(
+  raw: unknown,
+  label: string,
+): ValidationResult<ConversationTurn> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: `${label} must be a valid conversation turn object.`,
+    };
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.turnKey !== "string" ||
+    !candidate.turnKey.trim() ||
+    (candidate.role !== "speaker" && candidate.role !== "user") ||
+    typeof candidate.text !== "string" ||
+    !candidate.text.trim() ||
+    typeof candidate.timestamp !== "string" ||
+    typeof candidate.isFinal !== "boolean"
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: `${label} contains missing or invalid conversation turn fields.`,
+    };
+  }
+
+  if (!candidate.isFinal) {
+    return {
+      ok: false,
+      status: 400,
+      code: "FINAL_UTTERANCE_REQUIRED",
+      error: `${label} must be finalized (isFinal: true).`,
+    };
+  }
+
+  const turnKey = candidate.turnKey.trim();
+  const text = candidate.text.trim();
+  const timestamp = candidate.timestamp.trim();
+
+  if (turnKey.length > MAX_TURN_KEY_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `${label}.turnKey exceeds ${MAX_TURN_KEY_LENGTH} characters.`,
+    };
+  }
+
+  if (text.length > MAX_TURN_TEXT_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `${label}.text exceeds ${MAX_TURN_TEXT_LENGTH} characters.`,
+    };
+  }
+
+  if (timestamp.length > MAX_TIMESTAMP_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `${label}.timestamp exceeds ${MAX_TIMESTAMP_LENGTH} characters.`,
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      turnKey,
+      role: candidate.role,
+      text,
+      timestamp,
+      isFinal: true,
+    },
+  };
+}
+
+export function validateSuggestionPayload(
+  rawBody: unknown,
+): ValidationResult<SuggestionRequestPayload> {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "Request body must be a JSON object.",
+    };
+  }
+
+  const body = rawBody as Record<string, unknown>;
+
+  const latestResult = validateTurnStrict(
+    body.latestFinalUtterance,
+    "latestFinalUtterance",
+  );
+  if (!latestResult.ok) {
+    return latestResult;
+  }
+
+  const history: ConversationTurn[] = [];
+  if (body.history !== undefined) {
+    if (!Array.isArray(body.history)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: "history must be an array of finalized conversation turns.",
+      };
+    }
+
+    if (body.history.length > MAX_HISTORY_TURNS) {
+      return {
+        ok: false,
+        status: 400,
+        code: "PAYLOAD_TOO_LARGE",
+        error: `history exceeds the maximum of ${MAX_HISTORY_TURNS} turns.`,
+      };
+    }
+
+    for (let i = 0; i < body.history.length; i += 1) {
+      const turnResult = validateTurnStrict(body.history[i], `history[${i}]`);
+      if (!turnResult.ok) {
+        return turnResult;
+      }
+      history.push(turnResult.value);
+    }
+  }
+
+  let activePartialText: string | undefined;
+  if (body.activePartialText !== undefined) {
+    if (typeof body.activePartialText !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: "activePartialText must be a string.",
+      };
+    }
+    const trimmedPartial = body.activePartialText.trim();
+    if (trimmedPartial.length > MAX_ACTIVE_PARTIAL_LENGTH) {
+      return {
+        ok: false,
+        status: 400,
+        code: "PAYLOAD_TOO_LARGE",
+        error: `activePartialText exceeds ${MAX_ACTIVE_PARTIAL_LENGTH} characters.`,
+      };
+    }
+    if (trimmedPartial.length > 0) {
+      activePartialText = trimmedPartial;
+    }
+  }
+
+  const summaryResult = validateContextSummaryStrict(
+    body.previousContextSummary,
+  );
+  if (!summaryResult.ok) {
+    return summaryResult;
+  }
+
+  if (
+    body.forceSuggest !== undefined &&
+    typeof body.forceSuggest !== "boolean"
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "forceSuggest must be a boolean.",
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      history,
+      latestFinalUtterance: latestResult.value,
+      activePartialText,
+      previousContextSummary: summaryResult.value,
+      forceSuggest: body.forceSuggest === true,
+    },
+  };
+}
+
+export function toProxySafeSuggestionErrorStatus(status: number): number {
+  return status === 502 || status === 503 || status === 504 ? 500 : status;
+}
+
+export interface CreateApiAppOptions {
+  suggestionGenerator?: typeof generateContextSuggestions;
+}
+
+export function createApiApp(options?: CreateApiAppOptions): express.Express {
+  const suggestionGenerator =
+    options?.suggestionGenerator ?? generateContextSuggestions;
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "100kb" }));
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      const bodyErr = err as { type?: string; status?: number };
+      if (
+        bodyErr?.type === "entity.parse.failed" ||
+        (err instanceof SyntaxError && bodyErr?.status === 400)
+      ) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(400).json({
+          error: "Malformed JSON in request body.",
+          code: "MALFORMED_JSON",
+        });
+        return;
+      }
+
+      if (bodyErr?.type === "entity.too.large" || bodyErr?.status === 413) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(413).json({
+          error: "Request payload exceeds the maximum allowed size.",
+          code: "PAYLOAD_TOO_LARGE",
+        });
+        return;
+      }
+
+      next(err);
+    },
+  );
+
+  app.get("/api/health", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      serverBootId: SERVER_BOOT_ID,
+      startedAt: SERVER_STARTED_AT,
+      mode: process.env.NODE_ENV || "development",
+    });
+  });
+
+  app.post("/api/streaming-token", async (_req, res) => {
+    const apiKey = process.env.ASSEMBLYAI_API_KEY?.trim();
+
+    if (!apiKey) {
+      res.status(503).json({
+        error:
+          "ASSEMBLYAI_API_KEY is not configured on the server. Add it to your environment secrets.",
+        code: "AUTH_CONFIG_MISSING",
+      });
+      return;
+    }
+
+    try {
+      const client = new AssemblyAI({ apiKey });
+      const token = await client.streaming.createTemporaryToken({
+        expires_in_seconds: TOKEN_TTL_SECONDS,
+        max_session_duration_seconds: MAX_SESSION_DURATION_SECONDS,
+      });
+
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        token,
+        expiresInSeconds: TOKEN_TTL_SECONDS,
+      });
+    } catch (error) {
+      const rawMessage =
+        error instanceof Error ? error.message : "Unknown error";
+      const classified = classifyAssemblyAIError(rawMessage);
+      res.setHeader("Cache-Control", "no-store");
+      res.status(classified.status).json({
+        error: classified.userMessage,
+        code: classified.code,
+      });
+    }
+  });
+
+  app.post("/api/suggestions", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+
+    const validation = validateSuggestionPayload(req.body);
+    if (!validation.ok) {
+      res.status(validation.status).json({
+        error: validation.error,
+        code: validation.code,
+      });
+      return;
+    }
+
+    const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!geminiApiKey) {
+      res.status(toProxySafeSuggestionErrorStatus(503)).json({
+        error:
+          "GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.",
+        code: "GEMINI_CONFIG_MISSING",
+      });
+      return;
+    }
+
+    try {
+      const result = await suggestionGenerator(
+        geminiApiKey,
+        validation.value,
+      );
+      res.json(result);
+    } catch (error) {
+      if (error instanceof SuggestionServiceError) {
+        const responseStatus = toProxySafeSuggestionErrorStatus(error.status);
+        console.error("[POST /api/suggestions]", {
+          code: error.code,
+          upstreamStatus: error.status,
+          responseStatus,
+          message: error.message,
+        });
+        res.status(responseStatus).json({
+          error: error.message,
+          code: error.code,
+        });
+        return;
+      }
+
+      const rawMessage =
+        error instanceof Error ? error.message : "Unknown Gemini error";
+      const classified = classifyGeminiError(rawMessage);
+      const responseStatus = toProxySafeSuggestionErrorStatus(classified.status);
+      console.error("[POST /api/suggestions] unexpected failure", {
+        code: classified.code,
+        upstreamStatus: classified.status,
+        responseStatus,
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      res.status(responseStatus).json({
+        error: classified.userMessage,
+        code: classified.code,
+      });
+    }
+  });
+
+  app.use("/api", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(404).json({
+      error: "API endpoint not found.",
+      code: "API_NOT_FOUND",
+    });
+  });
+
+  app.use(
+    "/api",
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      if (res.headersSent) return;
+      const errObj = err as { status?: number; name?: string; message?: string };
+      const status =
+        typeof errObj?.status === "number" &&
+        errObj.status >= 400 &&
+        errObj.status < 600
+          ? errObj.status
+          : 500;
+      console.error("[/api error middleware]", {
+        status,
+        name: errObj?.name ?? "Error",
+      });
+      res.setHeader("Cache-Control", "no-store");
+      res.status(status).json({
+        error: "The server encountered an unexpected error handling this API request.",
+        code: "API_INTERNAL_ERROR",
+      });
+    },
+  );
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`NeuroTalk server listening on http://localhost:${PORT}`);
+  });
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error("Failed to start NeuroTalk server:", err);
+    process.exit(1);
+  });
+}
