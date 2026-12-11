@@ -96,6 +96,31 @@ function classifyGeminiError(message: string): {
     };
   }
 
+  if (
+    normalized.includes("503") ||
+    normalized.includes("unavailable") ||
+    normalized.includes("high demand")
+  ) {
+    return {
+      status: 503,
+      code: "GEMINI_SERVICE_UNAVAILABLE",
+      userMessage:
+        "The Gemini suggestion model is temporarily busy. Please try again shortly.",
+    };
+  }
+
+  if (
+    normalized.includes("timeout") ||
+    normalized.includes("timed out") ||
+    normalized.includes("deadline_exceeded")
+  ) {
+    return {
+      status: 504,
+      code: "GEMINI_TIMEOUT",
+      userMessage: "The suggestion request timed out. Please try again.",
+    };
+  }
+
   return {
     status: 502,
     code: "GEMINI_SUGGESTION_FAILED",

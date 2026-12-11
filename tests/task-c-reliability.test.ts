@@ -1,11 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
+import { ThinkingLevel } from "@google/genai";
 import { createApiApp } from "../server.ts";
 import {
+  buildGeminiRequestConfig,
+  FALLBACK_GEMINI_MODEL,
   formatConversationForPrompt,
+  GEMINI_MODEL,
   generateContextSuggestions,
+  mapProviderException,
   MIN_RETRY_REMAINING_MS,
+  parseAndNormalizeGeminiSuggestionText,
   PER_ATTEMPT_TIMEOUT_MS,
   RETRY_BACKOFF_MS,
   selectTurnsForPrompt,
@@ -712,3 +718,398 @@ test("C.4.3 Composite greeting inquiries suppress trailing status replies withou
     true,
   );
 });
+
+test("C.5.1 Error classification precedence: 404 is GEMINI_MODEL_NOT_FOUND, 503 with 'timeout' stays GEMINI_SERVICE_UNAVAILABLE, and 429 stays GEMINI_RATE_LIMITED", () => {
+  assert.equal(GEMINI_MODEL, "gemini-3.1-flash-lite");
+  assert.equal(FALLBACK_GEMINI_MODEL, "gemini-4-hydrogen");
+
+  const notFound = mapProviderException({
+    name: "ApiError",
+    status: 404,
+    message: 'got status: 404 NOT_FOUND. {"error":{"code":404,"message":"models/bad-model is not found","status":"NOT_FOUND"}}',
+  });
+  assert.equal(notFound.code, "GEMINI_MODEL_NOT_FOUND");
+  assert.equal(notFound.status, 404);
+
+  const unavailableWithTimeoutWord = mapProviderException({
+    name: "ApiError",
+    status: 503,
+    message: '{"error":{"code":503,"message":"Upstream timeout while scheduling","status":"UNAVAILABLE"}}',
+  });
+  assert.equal(unavailableWithTimeoutWord.code, "GEMINI_SERVICE_UNAVAILABLE");
+  assert.equal(unavailableWithTimeoutWord.status, 503);
+
+  const server500 = mapProviderException({ name: "ApiError", status: 500, message: "INTERNAL" });
+  assert.equal(server500.code, "GEMINI_SERVICE_UNAVAILABLE");
+
+  const server502 = mapProviderException({ name: "ApiError", status: 502, message: "BAD_GATEWAY" });
+  assert.equal(server502.code, "GEMINI_SERVICE_UNAVAILABLE");
+
+  const timeout504 = mapProviderException({ name: "ApiError", status: 504, message: "DEADLINE_EXCEEDED" });
+  assert.equal(timeout504.code, "GEMINI_TIMEOUT");
+
+  const rateLimit429 = mapProviderException({
+    name: "ApiError",
+    status: 429,
+    message: '{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}',
+  });
+  assert.equal(rateLimit429.code, "GEMINI_RATE_LIMITED");
+  assert.equal(rateLimit429.status, 429);
+});
+
+test("C.5.2 Request config construction sets schema and ThinkingLevel.LOW only on fallback model", () => {
+  const controller = new AbortController();
+  const payload = makeSamplePayload("Did you enjoy your time?");
+
+  const primaryCfg = buildGeminiRequestConfig(payload, GEMINI_MODEL, controller.signal);
+  assert.equal(primaryCfg.model, "gemini-3.1-flash-lite");
+  assert.equal(primaryCfg.config.responseMimeType, "application/json");
+  assert.ok(primaryCfg.config.responseSchema);
+  assert.match(primaryCfg.config.systemInstruction, /NeuroTalk/);
+  assert.equal(primaryCfg.config.abortSignal, controller.signal);
+  assert.equal("thinkingConfig" in primaryCfg.config, false);
+
+  const fallbackCfg = buildGeminiRequestConfig(payload, FALLBACK_GEMINI_MODEL, controller.signal);
+  assert.equal(fallbackCfg.model, "gemini-4-hydrogen");
+  assert.equal(fallbackCfg.config.responseMimeType, "application/json");
+  assert.equal(fallbackCfg.config.responseSchema, primaryCfg.config.responseSchema);
+  assert.equal(fallbackCfg.config.systemInstruction, primaryCfg.config.systemInstruction);
+  assert.equal(fallbackCfg.config.abortSignal, controller.signal);
+  assert.deepEqual(
+    (fallbackCfg.config as { thinkingConfig?: { thinkingLevel: ThinkingLevel } }).thinkingConfig,
+    { thinkingLevel: ThinkingLevel.LOW },
+  );
+});
+
+test("C.5.3 Primary 503 -> fallback success, and primary 503 -> fallback 503", async () => {
+  const modelsSuccess: string[] = [];
+  const recovered = await generateContextSuggestions("dummy-key", makeSamplePayload(), {
+    retryBackoffMs: 10,
+    invokeAttempt: async (payload, _timeoutMs, _signal, model) => {
+      modelsSuccess.push(model);
+      if (modelsSuccess.length === 1) {
+        const err = new Error('{"error":{"code":503,"message":"High demand","status":"UNAVAILABLE"}}') as Error & {
+          status: number;
+        };
+        err.name = "ApiError";
+        err.status = 503;
+        throw err;
+      }
+      return makeReadyApiResponse(payload.latestFinalUtterance.turnKey);
+    },
+  });
+  assert.deepEqual(modelsSuccess, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+  assert.equal(recovered.suggestions.length, 3);
+
+  const modelsBothFail: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        retryBackoffMs: 10,
+        invokeAttempt: async (_payload, _timeoutMs, _signal, model) => {
+          modelsBothFail.push(model);
+          const err = new Error('{"error":{"code":503,"message":"Still unavailable","status":"UNAVAILABLE"}}') as Error & {
+            status: number;
+          };
+          err.name = "ApiError";
+          err.status = 503;
+          throw err;
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_SERVICE_UNAVAILABLE" &&
+      err.status === 503,
+  );
+  assert.deepEqual(modelsBothFail, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+});
+
+test("C.5.4 Primary 503 -> fallback timeout, and caller cancellation during fallback", async () => {
+  const modelsTimeout: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        totalBudgetMs: 350,
+        perAttemptTimeoutMs: 250,
+        minRetryRemainingMs: 100,
+        retryBackoffMs: 15,
+        invokeAttempt: async (_payload, _timeoutMs, signal, model) => {
+          modelsTimeout.push(model);
+          if (modelsTimeout.length === 1) {
+            const err = new Error("UNAVAILABLE") as Error & { status: number };
+            err.name = "ApiError";
+            err.status = 503;
+            throw err;
+          }
+          return await new Promise<SuggestionApiResponse>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError && err.code === "GEMINI_TIMEOUT",
+  );
+  assert.deepEqual(modelsTimeout, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+
+  // Caller cancellation while attempt 2 (fallback) is actively in flight
+  const callerController = new AbortController();
+  const modelsCancel: string[] = [];
+  let fallbackSignalAborted = false;
+
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        signal: callerController.signal,
+        totalBudgetMs: 5000,
+        perAttemptTimeoutMs: 3000,
+        minRetryRemainingMs: 1000,
+        retryBackoffMs: 10,
+        invokeAttempt: async (_payload, _timeoutMs, signal, model) => {
+          modelsCancel.push(model);
+          if (modelsCancel.length === 1) {
+            const err = new Error("UNAVAILABLE") as Error & { status: number };
+            err.name = "ApiError";
+            err.status = 503;
+            throw err;
+          }
+          setTimeout(() => callerController.abort(), 25);
+          return await new Promise<SuggestionApiResponse>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                fallbackSignalAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_REQUEST_CANCELLED",
+  );
+  assert.deepEqual(modelsCancel, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+  assert.equal(fallbackSignalAborted, true);
+});
+
+test("C.5.5 Primary 429 and primary 404 do not trigger automatic fallback", async () => {
+  const models429: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        retryBackoffMs: 10,
+        invokeAttempt: async (_payload, _timeoutMs, _signal, model) => {
+          models429.push(model);
+          const err = new Error('{"error":{"code":429,"message":"Rate limit","status":"RESOURCE_EXHAUSTED"}}') as Error & {
+            status: number;
+          };
+          err.name = "ApiError";
+          err.status = 429;
+          throw err;
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError && err.code === "GEMINI_RATE_LIMITED",
+  );
+  assert.deepEqual(models429, [GEMINI_MODEL]);
+
+  const models404: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        retryBackoffMs: 10,
+        invokeAttempt: async (_payload, _timeoutMs, _signal, model) => {
+          models404.push(model);
+          const err = new Error('{"error":{"code":404,"message":"Model not found","status":"NOT_FOUND"}}') as Error & {
+            status: number;
+          };
+          err.name = "ApiError";
+          err.status = 404;
+          throw err;
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_MODEL_NOT_FOUND" &&
+      err.status === 404,
+  );
+  assert.deepEqual(models404, [GEMINI_MODEL]);
+});
+
+test("C.5.6 Malformed fallback JSON and fallback with fewer than 3 candidates surface validation errors", async () => {
+  const modelsMalformed: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        retryBackoffMs: 10,
+        invokeAttempt: async (payload, _timeoutMs, _signal, model) => {
+          modelsMalformed.push(model);
+          if (modelsMalformed.length === 1) {
+            const err = new Error("UNAVAILABLE") as Error & { status: number };
+            err.name = "ApiError";
+            err.status = 503;
+            throw err;
+          }
+          return parseAndNormalizeGeminiSuggestionText(
+            "{not-valid-json",
+            payload.latestFinalUtterance.turnKey,
+          );
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_MALFORMED_RESPONSE",
+  );
+  assert.deepEqual(modelsMalformed, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+
+  const modelsIncomplete: string[] = [];
+  await assert.rejects(
+    () =>
+      generateContextSuggestions("dummy-key", makeSamplePayload(), {
+        retryBackoffMs: 10,
+        invokeAttempt: async (payload, _timeoutMs, _signal, model) => {
+          modelsIncomplete.push(model);
+          if (modelsIncomplete.length === 1) {
+            const err = new Error("UNAVAILABLE") as Error & { status: number };
+            err.name = "ApiError";
+            err.status = 503;
+            throw err;
+          }
+          return parseAndNormalizeGeminiSuggestionText(
+            JSON.stringify({
+              opportunity: { shouldSuggest: true, reason: "Direct question." },
+              context: {
+                currentTopic: "Greeting",
+                summaryLine: "Speaker asked a question.",
+                discussionPoints: ["Greeting"],
+              },
+              candidates: [
+                { text: "Yes, thanks!", intentLabel: "Confirm", relevanceScore: 0.9 },
+                { text: "Doing well.", intentLabel: "Reply", relevanceScore: 0.8 },
+              ],
+            }),
+            payload.latestFinalUtterance.turnKey,
+          );
+        },
+      }),
+    (err: unknown) =>
+      err instanceof SuggestionServiceError &&
+      err.code === "GEMINI_INCOMPLETE_CANDIDATES",
+  );
+  assert.deepEqual(modelsIncomplete, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+});
+
+test("C.5.7 Structured recovery logging captures fallback metrics cleanly without errors or sensitive data", async () => {
+  const infoLogs: unknown[][] = [];
+  const warnLogs: unknown[][] = [];
+  const errorLogs: unknown[][] = [];
+
+  const origInfo = console.info;
+  const origWarn = console.warn;
+  const origError = console.error;
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args);
+  };
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args);
+  };
+  console.error = (...args: unknown[]) => {
+    errorLogs.push(args);
+  };
+
+  try {
+    const secretKey = "AIzaSyTestFakeSecretKey1234567890";
+    const sensitiveTranscript = "PRIVATE_MEDICAL_CONFESSION_XYZ";
+    const sensitiveSummary = "PRIVATE_SUMMARY_SECRET_ABC";
+
+    const payload: SuggestionRequestPayload = {
+      history: [makeTurn(1, sensitiveTranscript)],
+      latestFinalUtterance: makeTurn(2, "How did the appointment go?"),
+      previousContextSummary: {
+        currentTopic: sensitiveSummary,
+        summaryLine: sensitiveSummary,
+        discussionPoints: [sensitiveSummary],
+      },
+    };
+
+    let attemptCount = 0;
+    await generateContextSuggestions(secretKey, payload, {
+      retryBackoffMs: 15,
+      invokeAttempt: async (reqPayload) => {
+        attemptCount += 1;
+        if (attemptCount === 1) {
+          const err = new Error(
+            `{"error":{"code":503,"message":"Busy with key=${secretKey}","status":"UNAVAILABLE"}}`,
+          ) as Error & { status: number };
+          err.name = "ApiError";
+          err.status = 503;
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        return makeReadyApiResponse(reqPayload.latestFinalUtterance.turnKey);
+      },
+    });
+
+    assert.equal(errorLogs.length, 0, "Recovered retry must not emit console.error");
+    assert.equal(warnLogs.length, 1, "Attempt 1 retryable failure must log via console.warn");
+    assert.equal(infoLogs.length, 1, "Recovered fallback must log structured outcome via console.info");
+
+    const [tag, entry] = infoLogs[0] as [string, Record<string, unknown>];
+    assert.equal(tag, "[suggestionService:fallback]");
+    assert.equal(entry.primaryModel, GEMINI_MODEL);
+    assert.equal(entry.primaryFailureCode, "GEMINI_SERVICE_UNAVAILABLE");
+    assert.equal(entry.primaryFailureStatus, 503);
+    assert.equal(entry.fallbackModel, FALLBACK_GEMINI_MODEL);
+    assert.equal(entry.fallbackSucceeded, true);
+    assert.equal(typeof entry.fallbackAttemptLatencyMs, "number");
+    assert.ok((entry.fallbackAttemptLatencyMs as number) >= 0);
+    assert.equal(typeof entry.totalRequestDurationMs, "number");
+    assert.ok((entry.totalRequestDurationMs as number) >= 15);
+
+    const serializedLogs = JSON.stringify({ infoLogs, warnLogs });
+    assert.equal(serializedLogs.includes(secretKey), false, "API key must never appear in logs");
+    assert.equal(serializedLogs.includes(sensitiveTranscript), false, "Transcript text must never appear in logs");
+    assert.equal(serializedLogs.includes(sensitiveSummary), false, "Context summary must never appear in logs");
+
+    // Failed fallback emits error-level fallback_outcome with failure fields
+    infoLogs.length = 0;
+    warnLogs.length = 0;
+    errorLogs.length = 0;
+    await assert.rejects(() =>
+      generateContextSuggestions(secretKey, payload, {
+        retryBackoffMs: 10,
+        invokeAttempt: async () => {
+          const err = new Error("UNAVAILABLE") as Error & { status: number };
+          err.name = "ApiError";
+          err.status = 503;
+          throw err;
+        },
+      }),
+    );
+    assert.equal(infoLogs.length, 0);
+    assert.equal(warnLogs.length, 1);
+    const failedOutcome = errorLogs.find((call) => call[0] === "[suggestionService:fallback]");
+    assert.ok(failedOutcome, "Failed fallback must emit structured fallback_outcome log");
+    const failedEntry = failedOutcome[1] as Record<string, unknown>;
+    assert.equal(failedEntry.primaryModel, GEMINI_MODEL);
+    assert.equal(failedEntry.primaryFailureCode, "GEMINI_SERVICE_UNAVAILABLE");
+    assert.equal(failedEntry.primaryFailureStatus, 503);
+    assert.equal(failedEntry.fallbackModel, FALLBACK_GEMINI_MODEL);
+    assert.equal(failedEntry.fallbackSucceeded, false);
+    assert.equal(failedEntry.fallbackFailureCode, "GEMINI_SERVICE_UNAVAILABLE");
+    assert.equal(failedEntry.fallbackFailureStatus, 503);
+    assert.equal(typeof failedEntry.fallbackAttemptLatencyMs, "number");
+    assert.equal(typeof failedEntry.totalRequestDurationMs, "number");
+  } finally {
+    console.info = origInfo;
+    console.warn = origWarn;
+    console.error = origError;
+  }
+});
+
+

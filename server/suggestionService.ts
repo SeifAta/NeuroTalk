@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type {
   ConversationContextSummary,
   ConversationTurn,
@@ -8,7 +8,8 @@ import type {
   SuggestionRequestPayload,
 } from "../src/types/suggestions.ts";
 
-export const GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const GEMINI_MODEL = "gemini-3.1-flash-lite";
+export const FALLBACK_GEMINI_MODEL = "gemini-4-hydrogen";
 export const TOTAL_SUGGESTION_BUDGET_MS = 12000;
 export const PER_ATTEMPT_TIMEOUT_MS = 8500;
 export const MIN_RETRY_REMAINING_MS = 3000;
@@ -20,6 +21,7 @@ const MAX_NO_SUMMARY_HISTORY_TURNS = 14;
 export type SuggestionServiceErrorCode =
   | "GEMINI_AUTH_FAILED"
   | "GEMINI_RATE_LIMITED"
+  | "GEMINI_MODEL_NOT_FOUND"
   | "GEMINI_SERVICE_UNAVAILABLE"
   | "GEMINI_EMPTY_RESPONSE"
   | "GEMINI_MALFORMED_RESPONSE"
@@ -84,10 +86,24 @@ function normalizeDuplicateKey(text: string): string {
 function redactErrorDetails(raw: string): string {
   return raw
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/(api[_-]?key|token|authorization)=([^&\s]+)/gi, "$1=[REDACTED]")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 260);
+}
+
+export interface FallbackOutcomeLog {
+  event: "fallback_outcome";
+  primaryModel: string;
+  primaryFailureCode: SuggestionServiceErrorCode;
+  primaryFailureStatus: number;
+  fallbackModel: string;
+  fallbackAttemptLatencyMs: number;
+  fallbackSucceeded: boolean;
+  fallbackFailureCode?: SuggestionServiceErrorCode;
+  fallbackFailureStatus?: number;
+  totalRequestDurationMs: number;
 }
 
 function logSuggestionFailure(
@@ -95,6 +111,8 @@ function logSuggestionFailure(
   attempt: number,
   mapped: SuggestionServiceError,
   rawErr: unknown,
+  modelUsed: string = GEMINI_MODEL,
+  level: "warn" | "error" = "error",
 ): void {
   const errObj = rawErr as {
     name?: string;
@@ -102,9 +120,10 @@ function logSuggestionFailure(
     status?: number;
     code?: string | number;
   };
-  console.error("[suggestionService]", {
+  const logger = level === "warn" ? console.warn : console.error;
+  logger("[suggestionService]", {
     stage,
-    model: GEMINI_MODEL,
+    model: modelUsed,
     attempt,
     mappedCode: mapped.code,
     mappedStatus: mapped.status,
@@ -113,6 +132,11 @@ function logSuggestionFailure(
     rawCode: errObj?.code ?? null,
     detail: redactErrorDetails(errObj?.message ?? String(rawErr)),
   });
+}
+
+function logFallbackOutcome(entry: FallbackOutcomeLog): void {
+  const logger = entry.fallbackSucceeded ? console.info : console.error;
+  logger("[suggestionService:fallback]", entry);
 }
 
 function normalizeOpportunityDecision(
@@ -425,21 +449,108 @@ export function parseAndNormalizeGeminiSuggestionText(
   };
 }
 
+interface ExtractedProviderErrorMetadata {
+  name?: string;
+  httpStatus?: number;
+  providerStatus?: string;
+  providerReason?: string;
+  errorCode?: string | number;
+  detailMessage: string;
+}
+
+function extractProviderErrorMetadata(
+  err: unknown,
+): ExtractedProviderErrorMetadata {
+  const errObj = err as {
+    name?: unknown;
+    message?: unknown;
+    status?: unknown;
+    code?: unknown;
+    error?: { code?: unknown; status?: unknown; message?: unknown };
+  };
+
+  const name = typeof errObj?.name === "string" ? errObj.name : undefined;
+  const rawMessage =
+    typeof errObj?.message === "string" ? errObj.message : String(err);
+  let httpStatus =
+    typeof errObj?.status === "number" && Number.isFinite(errObj.status)
+      ? errObj.status
+      : undefined;
+  let providerStatus =
+    typeof errObj?.error?.status === "string"
+      ? errObj.error.status.toUpperCase()
+      : undefined;
+  let providerReason: string | undefined;
+  let detailMessage = rawMessage;
+
+  if (httpStatus === undefined && typeof errObj?.error?.code === "number") {
+    httpStatus = errObj.error.code;
+  }
+
+  const trimmed = rawMessage.trim();
+  const jsonStart = trimmed.indexOf("{");
+  const jsonEnd = trimmed.lastIndexOf("}");
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1)) as {
+        error?: {
+          code?: unknown;
+          status?: unknown;
+          message?: unknown;
+          details?: Array<{ reason?: unknown }>;
+        };
+        code?: unknown;
+        status?: unknown;
+        message?: unknown;
+      };
+      const nested = parsed.error ?? parsed;
+      if (httpStatus === undefined && typeof nested.code === "number") {
+        httpStatus = nested.code;
+      }
+      if (!providerStatus && typeof nested.status === "string") {
+        providerStatus = nested.status.toUpperCase();
+      }
+      if (typeof nested.message === "string" && nested.message.trim()) {
+        detailMessage = nested.message;
+      }
+      if (Array.isArray(parsed.error?.details)) {
+        const reasonItem = parsed.error.details.find(
+          (d) => typeof d?.reason === "string",
+        );
+        if (typeof reasonItem?.reason === "string") {
+          providerReason = reasonItem.reason.toUpperCase();
+        }
+      }
+    } catch {
+      // Non-JSON error message; fall back to rawMessage.
+    }
+  }
+
+  const errorCode =
+    typeof errObj?.code === "string" || typeof errObj?.code === "number"
+      ? errObj.code
+      : undefined;
+
+  return {
+    name,
+    httpStatus,
+    providerStatus,
+    providerReason,
+    errorCode,
+    detailMessage,
+  };
+}
+
 export function mapProviderException(err: unknown): SuggestionServiceError {
   if (err instanceof SuggestionServiceError) {
     return err;
   }
 
-  const domOrErr = err as { name?: string; message?: string; status?: number };
-  const message = domOrErr?.message ?? String(err);
-  const lower = message.toLowerCase();
+  const meta = extractProviderErrorMetadata(err);
+  const lower = `${meta.detailMessage} ${String((err as { message?: unknown })?.message ?? "")}`.toLowerCase();
 
-  if (
-    domOrErr?.name === "TimeoutError" ||
-    domOrErr?.name === "AbortError" ||
-    lower.includes("timed out") ||
-    lower.includes("timeout")
-  ) {
+  // 1. Explicit Abort/Timeout DOM exceptions take immediate precedence.
+  if (meta.name === "TimeoutError" || meta.name === "AbortError") {
     return new SuggestionServiceError(
       "GEMINI_TIMEOUT",
       504,
@@ -447,12 +558,13 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
     );
   }
 
+  // 2. Prefer structured HTTP status and provider status/reason codes over substrings.
   if (
-    domOrErr?.status === 401 ||
-    domOrErr?.status === 403 ||
-    lower.includes("api_key_invalid") ||
-    lower.includes("permission_denied") ||
-    lower.includes("api key")
+    meta.httpStatus === 401 ||
+    meta.httpStatus === 403 ||
+    meta.providerStatus === "UNAUTHENTICATED" ||
+    meta.providerStatus === "PERMISSION_DENIED" ||
+    meta.providerReason === "API_KEY_INVALID"
   ) {
     return new SuggestionServiceError(
       "GEMINI_AUTH_FAILED",
@@ -462,9 +574,113 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
   }
 
   if (
-    domOrErr?.status === 429 ||
+    meta.httpStatus === 429 ||
+    meta.providerStatus === "RESOURCE_EXHAUSTED"
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_RATE_LIMITED",
+      429,
+      "Gemini suggestion quota was temporarily exceeded. Please wait a moment and try again.",
+    );
+  }
+
+  if (meta.httpStatus === 404 || meta.providerStatus === "NOT_FOUND") {
+    return new SuggestionServiceError(
+      "GEMINI_MODEL_NOT_FOUND",
+      404,
+      "The configured Gemini suggestion model or resource was not found.",
+    );
+  }
+
+  if (
+    meta.httpStatus === 500 ||
+    meta.httpStatus === 502 ||
+    meta.httpStatus === 503 ||
+    meta.providerStatus === "INTERNAL" ||
+    meta.providerStatus === "BAD_GATEWAY" ||
+    meta.providerStatus === "UNAVAILABLE"
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_SERVICE_UNAVAILABLE",
+      503,
+      "The Gemini suggestion model is temporarily busy. Please try again shortly.",
+    );
+  }
+
+  if (meta.httpStatus === 504 || meta.providerStatus === "DEADLINE_EXCEEDED") {
+    return new SuggestionServiceError(
+      "GEMINI_TIMEOUT",
+      504,
+      "The suggestion request timed out. Please try again.",
+    );
+  }
+
+  if (
+    meta.httpStatus === 400 ||
+    meta.providerStatus === "INVALID_ARGUMENT"
+  ) {
+    if (
+      lower.includes("api_key_invalid") ||
+      lower.includes("api key not valid")
+    ) {
+      return new SuggestionServiceError(
+        "GEMINI_AUTH_FAILED",
+        401,
+        "Gemini API authentication failed. Verify GEMINI_API_KEY in Settings > Secrets.",
+      );
+    }
+    return new SuggestionServiceError(
+      "GEMINI_SUGGESTION_FAILED",
+      502,
+      "Unable to generate response suggestions right now.",
+    );
+  }
+
+  // 3. Structured network error codes.
+  const upperErrCode =
+    typeof meta.errorCode === "string" ? meta.errorCode.toUpperCase() : "";
+  if (
+    upperErrCode === "ENOTFOUND" ||
+    upperErrCode === "ECONNREFUSED" ||
+    upperErrCode === "ECONNRESET" ||
+    upperErrCode === "EAI_AGAIN" ||
+    upperErrCode === "UND_ERR_CONNECT_TIMEOUT"
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_NETWORK_ERROR",
+      502,
+      "Network error while contacting the suggestion service. Check your connection and try again.",
+    );
+  }
+
+  // 4. Unstructured message substring fallbacks when no structured status/code exists.
+  if (
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("deadline_exceeded")
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_TIMEOUT",
+      504,
+      "The suggestion request timed out. Please try again.",
+    );
+  }
+
+  if (
+    lower.includes("api_key_invalid") ||
+    lower.includes("permission_denied") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("invalid api key")
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_AUTH_FAILED",
+      401,
+      "Gemini API authentication failed. Verify GEMINI_API_KEY in Settings > Secrets.",
+    );
+  }
+
+  if (
     lower.includes("resource_exhausted") ||
-    lower.includes("429") ||
     lower.includes("quota") ||
     lower.includes("rate limit")
   ) {
@@ -476,11 +692,9 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
   }
 
   if (
-    domOrErr?.status === 503 ||
-    lower.includes('"code":503') ||
-    lower.includes('"status":"unavailable"') ||
     lower.includes("high demand") ||
-    lower.includes("service unavailable")
+    lower.includes("service unavailable") ||
+    lower.includes("temporarily unavailable")
   ) {
     return new SuggestionServiceError(
       "GEMINI_SERVICE_UNAVAILABLE",
@@ -491,7 +705,7 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
 
   if (
     lower.includes("fetch failed") ||
-    lower.includes("network") ||
+    lower.includes("network error") ||
     lower.includes("enotfound") ||
     lower.includes("econnrefused") ||
     lower.includes("econnreset")
@@ -500,6 +714,18 @@ export function mapProviderException(err: unknown): SuggestionServiceError {
       "GEMINI_NETWORK_ERROR",
       502,
       "Network error while contacting the suggestion service. Check your connection and try again.",
+    );
+  }
+
+  if (
+    lower.includes("not_found") ||
+    lower.includes("model is not found") ||
+    lower.includes("was not found")
+  ) {
+    return new SuggestionServiceError(
+      "GEMINI_MODEL_NOT_FOUND",
+      404,
+      "The configured Gemini suggestion model or resource was not found.",
     );
   }
 
@@ -625,12 +851,11 @@ const SUGGESTION_RESPONSE_SCHEMA = {
   required: ["opportunity", "context", "candidates"],
 } as const;
 
-async function invokeGeminiOnce(
-  ai: GoogleGenAI,
+export function buildGeminiRequestConfig(
   payload: SuggestionRequestPayload,
-  _attemptTimeoutMs: number,
-  abortSignal: AbortSignal,
-): Promise<SuggestionApiResponse> {
+  model: string = GEMINI_MODEL,
+  abortSignal?: AbortSignal,
+) {
   const transcriptBlock = formatConversationForPrompt(
     payload.history,
     payload.latestFinalUtterance,
@@ -660,17 +885,31 @@ async function invokeGeminiOnce(
 
   const prompt = `${transcriptBlock}\n\nEvaluate the latest finalized speaker turn.`;
 
+  return {
+    model,
+    contents: prompt,
+    config: {
+      systemInstruction,
+      responseMimeType: "application/json",
+      responseSchema: SUGGESTION_RESPONSE_SCHEMA,
+      ...(model === FALLBACK_GEMINI_MODEL
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : {}),
+      ...(abortSignal ? { abortSignal } : {}),
+    },
+  };
+}
+
+async function invokeGeminiOnce(
+  ai: GoogleGenAI,
+  payload: SuggestionRequestPayload,
+  _attemptTimeoutMs: number,
+  abortSignal: AbortSignal,
+  model: string = GEMINI_MODEL,
+): Promise<SuggestionApiResponse> {
+  const requestParams = buildGeminiRequestConfig(payload, model, abortSignal);
   const response = await runWithAbortSignal(
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: SUGGESTION_RESPONSE_SCHEMA,
-        abortSignal,
-      },
-    }),
+    ai.models.generateContent(requestParams),
     abortSignal,
   );
 
@@ -695,6 +934,7 @@ export interface GenerateSuggestionsOptions {
     payload: SuggestionRequestPayload,
     attemptTimeoutMs: number,
     signal: AbortSignal,
+    model: string,
   ) => Promise<SuggestionApiResponse>;
 }
 
@@ -729,11 +969,18 @@ export async function generateContextSuggestions(
       reqPayload: SuggestionRequestPayload,
       timeoutMs: number,
       signal: AbortSignal,
-    ) => invokeGeminiOnce(ai, reqPayload, timeoutMs, signal));
+      model: string,
+    ) => invokeGeminiOnce(ai, reqPayload, timeoutMs, signal, model));
 
-  const deadline = Date.now() + totalBudgetMs;
+  const requestStartedAt = Date.now();
+  const deadline = requestStartedAt + totalBudgetMs;
   const maxAttempts = 2;
   let lastError: SuggestionServiceError | null = null;
+  let primaryFailureInfo: {
+    model: string;
+    code: SuggestionServiceErrorCode;
+    status: number;
+  } | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (callerSignal?.aborted) {
@@ -745,6 +992,7 @@ export async function generateContextSuggestions(
       throw lastError ?? createTimeoutError();
     }
 
+    const attemptModel = attempt === 1 ? GEMINI_MODEL : FALLBACK_GEMINI_MODEL;
     const attemptTimeoutMs = Math.min(
       perAttemptTimeoutMs,
       remainingBeforeAttempt,
@@ -765,23 +1013,61 @@ export async function generateContextSuggestions(
     const attemptStartedAt = Date.now();
     try {
       const result = await runWithAbortSignal(
-        runAttempt(payload, attemptTimeoutMs, attemptController.signal),
+        runAttempt(
+          payload,
+          attemptTimeoutMs,
+          attemptController.signal,
+          attemptModel,
+        ),
         attemptController.signal,
       );
+      if (attempt === 2 && primaryFailureInfo) {
+        logFallbackOutcome({
+          event: "fallback_outcome",
+          primaryModel: primaryFailureInfo.model,
+          primaryFailureCode: primaryFailureInfo.code,
+          primaryFailureStatus: primaryFailureInfo.status,
+          fallbackModel: attemptModel,
+          fallbackAttemptLatencyMs: Date.now() - attemptStartedAt,
+          fallbackSucceeded: true,
+          totalRequestDurationMs: Date.now() - requestStartedAt,
+        });
+      }
       return result;
     } catch (err) {
+      const attemptElapsedMs = Date.now() - attemptStartedAt;
+
       if (callerSignal?.aborted) {
         const cancelled = createCancelledError();
-        logSuggestionFailure("invokeGeminiOnce", attempt, cancelled, err);
+        logSuggestionFailure(
+          "invokeGeminiOnce",
+          attempt,
+          cancelled,
+          err,
+          attemptModel,
+          "warn",
+        );
+        if (attempt === 2 && primaryFailureInfo) {
+          logFallbackOutcome({
+            event: "fallback_outcome",
+            primaryModel: primaryFailureInfo.model,
+            primaryFailureCode: primaryFailureInfo.code,
+            primaryFailureStatus: primaryFailureInfo.status,
+            fallbackModel: attemptModel,
+            fallbackAttemptLatencyMs: attemptElapsedMs,
+            fallbackSucceeded: false,
+            fallbackFailureCode: cancelled.code,
+            fallbackFailureStatus: cancelled.status,
+            totalRequestDurationMs: Date.now() - requestStartedAt,
+          });
+        }
         throw cancelled;
       }
 
-      const attemptElapsedMs = Date.now() - attemptStartedAt;
       const mapped = attemptTimedOut
         ? createTimeoutError()
         : mapProviderException(err);
       lastError = mapped;
-      logSuggestionFailure("invokeGeminiOnce", attempt, mapped, err);
 
       const remainingAfterAttempt = deadline - Date.now();
       const consumedFullAttemptTimeout =
@@ -798,9 +1084,39 @@ export async function generateContextSuggestions(
           mapped.code === "GEMINI_SERVICE_UNAVAILABLE" ||
           mapped.code === "GEMINI_NETWORK_ERROR");
 
+      logSuggestionFailure(
+        "invokeGeminiOnce",
+        attempt,
+        mapped,
+        err,
+        attemptModel,
+        isRetryable ? "warn" : "error",
+      );
+
+      if (attempt === 2 && primaryFailureInfo) {
+        logFallbackOutcome({
+          event: "fallback_outcome",
+          primaryModel: primaryFailureInfo.model,
+          primaryFailureCode: primaryFailureInfo.code,
+          primaryFailureStatus: primaryFailureInfo.status,
+          fallbackModel: attemptModel,
+          fallbackAttemptLatencyMs: attemptElapsedMs,
+          fallbackSucceeded: false,
+          fallbackFailureCode: mapped.code,
+          fallbackFailureStatus: mapped.status,
+          totalRequestDurationMs: Date.now() - requestStartedAt,
+        });
+      }
+
       if (!isRetryable) {
         throw mapped;
       }
+
+      primaryFailureInfo = {
+        model: attemptModel,
+        code: mapped.code,
+        status: mapped.status,
+      };
 
       await sleepWithAbort(retryBackoffMs, callerSignal);
     } finally {
