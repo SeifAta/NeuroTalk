@@ -3,6 +3,7 @@ import type {
   ConversationContextSummary,
   ConversationTurn,
   OpportunityDecision,
+  PhoneticEvidence,
   ReconstructionCandidateKind,
   ReconstructionUncertaintyLevel,
   SuggestedResponse,
@@ -478,6 +479,7 @@ export function evaluateCandidateAcousticFit(
 
 export function formatAcousticEvidenceForPrompt(
   utterance: Pick<ConversationTurn, "text" | "acousticMetadata">,
+  phoneticEvidence?: PhoneticEvidence,
 ): string {
   const bounds = deriveSoftWordCountBounds(utterance);
   const meta = utterance.acousticMetadata;
@@ -489,37 +491,44 @@ export function formatAcousticEvidenceForPrompt(
 
   if (!meta) {
     parts.push("per_word_confidence=unavailable", "speech_duration=unavailable");
-    return `Acoustic & timing evidence: ${parts.join(", ")}`;
-  }
-
-  if (typeof meta.durationMs === "number" && Number.isFinite(meta.durationMs)) {
-    parts.push(
-      `speech_duration=${(meta.durationMs / 1000).toFixed(2)}s (${meta.durationMs}ms)`,
-    );
   } else {
-    parts.push("speech_duration=unavailable");
-  }
+    if (typeof meta.durationMs === "number" && Number.isFinite(meta.durationMs)) {
+      parts.push(
+        `speech_duration=${(meta.durationMs / 1000).toFixed(2)}s (${meta.durationMs}ms)`,
+      );
+    } else {
+      parts.push("speech_duration=unavailable");
+    }
 
-  if (typeof meta.avgWordConfidence === "number") {
-    parts.push(`avg_word_confidence=${meta.avgWordConfidence}`);
-  }
-  if (typeof meta.minWordConfidence === "number") {
-    parts.push(`min_word_confidence=${meta.minWordConfidence}`);
-  }
-  if (typeof meta.endOfTurnConfidence === "number") {
-    parts.push(`end_of_turn_confidence=${meta.endOfTurnConfidence}`);
-  }
-  if (meta.lowConfidenceWords && meta.lowConfidenceWords.length > 0) {
-    parts.push(`low_confidence_words=[${meta.lowConfidenceWords.join(", ")}]`);
+    if (typeof meta.avgWordConfidence === "number") {
+      parts.push(`avg_word_confidence=${meta.avgWordConfidence}`);
+    }
+    if (typeof meta.minWordConfidence === "number") {
+      parts.push(`min_word_confidence=${meta.minWordConfidence}`);
+    }
+    if (typeof meta.endOfTurnConfidence === "number") {
+      parts.push(`end_of_turn_confidence=${meta.endOfTurnConfidence}`);
+    }
+    if (meta.lowConfidenceWords && meta.lowConfidenceWords.length > 0) {
+      parts.push(`low_confidence_words=[${meta.lowConfidenceWords.join(", ")}]`);
+    }
   }
 
   const lines = [`Acoustic & timing evidence: ${parts.join(", ")}`];
-  if (meta.words && meta.words.length > 0 && meta.words.length <= 24) {
+  if (meta?.words && meta.words.length > 0 && meta.words.length <= 24) {
     const wordSummary = meta.words
       .map((w) => `${w.text}(${w.confidence.toFixed(2)})`)
       .join(" ");
     lines.push(`Word confidences: ${wordSummary}`);
   }
+
+  if (phoneticEvidence?.ipaSequence) {
+    lines.push(
+      `Supplementary phonetic evidence (IPA, uncertain): /${phoneticEvidence.ipaSequence}/ (tokens=${phoneticEvidence.tokenCount}, audio_duration=${(phoneticEvidence.sampleDurationMs / 1000).toFixed(2)}s, truncated=${phoneticEvidence.truncated}, model=${phoneticEvidence.source})`,
+      `Phonetic caveat: ${phoneticEvidence.confidenceNote}`,
+    );
+  }
+
   return lines.join("\n");
 }
 
@@ -753,6 +762,7 @@ export function formatConversationForPrompt(
   activePartialText?: string,
   previousContextSummary?: ConversationContextSummary | null,
   mode: SuggestionMode = "reply",
+  phoneticEvidence?: PhoneticEvidence,
 ): string {
   const hasSummary = Boolean(previousContextSummary);
   const selectedTurns = selectTurnsForPrompt(
@@ -818,7 +828,9 @@ export function formatConversationForPrompt(
   sections.push(["Transcript (oldest to newest):", ...lines].join("\n"));
 
   if (mode === "reconstruct") {
-    sections.push(formatAcousticEvidenceForPrompt(latestFinalUtterance));
+    sections.push(
+      formatAcousticEvidenceForPrompt(latestFinalUtterance, phoneticEvidence),
+    );
   }
 
   return sections.join("\n\n");
@@ -1513,19 +1525,27 @@ export function buildGeminiRequestConfig(
   abortSignal?: AbortSignal,
 ) {
   const mode: SuggestionMode = payload.mode ?? "reply";
+  const phoneticEvidence =
+    mode === "reconstruct" && payload.phoneticEvidence?.ipaSequence
+      ? payload.phoneticEvidence
+      : undefined;
   const transcriptBlock = formatConversationForPrompt(
     payload.history,
     payload.latestFinalUtterance,
     payload.activePartialText,
     payload.previousContextSummary,
     mode,
+    phoneticEvidence,
   );
 
   if (mode === "reconstruct") {
+    const hasPhoneticEvidence = Boolean(phoneticEvidence);
     const systemInstruction = [
       "You are NeuroTalk, an assistive English message-reconstruction engine helping a speaker with dysarthria communicate intelligibly.",
       "Your task is to infer the most likely intended message that the microphone speaker tried to say — NOT to reply to them as a conversation partner.",
-      "Evidence grounding: You receive the verbatim ASR transcript, preceding conversation context (distinguishing 'User (confirmed)' from 'User ASR (unconfirmed)'), any live partial transcript, and genuine ASR timing/confidence metadata (speech duration, word-level confidence, and soft plausible word-count range when available). You do NOT receive raw audio waveforms or phonetic alignments.",
+      hasPhoneticEvidence
+        ? "Evidence grounding: You receive the verbatim ASR transcript, preceding conversation context (distinguishing 'User (confirmed)' from 'User ASR (unconfirmed)'), any live partial transcript, genuine ASR timing/confidence metadata (speech duration, word-level confidence, and soft plausible word-count range when available), and supplementary IPA phonetic evidence extracted from the speaker's audio."
+        : "Evidence grounding: You receive the verbatim ASR transcript, preceding conversation context (distinguishing 'User (confirmed)' from 'User ASR (unconfirmed)'), any live partial transcript, and genuine ASR timing/confidence metadata (speech duration, word-level confidence, and soft plausible word-count range when available). You do NOT receive raw audio waveforms or phonetic alignments.",
       "",
       "STEP 1 — Context & Factual Grounding:",
       "- Separate explicitly stated facts from unconfirmed ASR and uncertain cross-turn inferences.",
@@ -1542,6 +1562,11 @@ export function buildGeminiRequestConfig(
       "STEP 2 — Minimal, Acoustic-Constrained Reconstruction & Context Non-Override:",
       "- Distinguish: (1) what the current utterance actually says, (2) what the user may intend based on context, and (3) what remains uncertain.",
       "- Treat ASR output as noisy evidence of what was spoken: low-confidence words are stronger candidates for substitution/omission errors, while high-confidence fluent ASR can still occasionally misrecognize dysarthric speech.",
+      ...(hasPhoneticEvidence
+        ? [
+            "- Treat the supplementary IPA phonetic sequence as uncertain acoustic evidence, NOT ground truth (the phoneme recognizer is uncalibrated for dysarthric speech and may omit, merge, or emit non-English phones). Do NOT enforce rigid phoneme-count-to-word-count matching. Use the IPA cues together with word confidence and context only to distinguish acoustically plausible interpretations when ASR is uncertain or degraded.",
+          ]
+        : []),
       "- Prefer minimal repairs and preserve the speaker's original wording whenever the utterance is already understandable.",
       "- Do NOT automatically add unrequested politeness fillers ('please', 'I would like', 'some', 'thank you') or stylistic expansions not supported by ASR or context. Do NOT penalize brief or telegraphic speech (e.g., 'Want water.', 'Pain left.') merely for grammatical incompleteness (prefer e.g. 'I want water.' or 'Want water.' over 'I would like some water, please.').",
       "- Use conversational context ONLY to help disambiguate genuinely ambiguous or degraded speech. NEVER let prior context override an already complete, intelligible current utterance (e.g., if the speaker changes topics or asks a clear question such as 'Would you like tea or coffee?' after an earlier incomplete turn), and NEVER reject a complete, intelligible utterance simply because it differs from prior context.",

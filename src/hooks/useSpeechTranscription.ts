@@ -18,6 +18,517 @@ const CHUNK_MS = 100;
 const LOW_WORD_CONFIDENCE_THRESHOLD = 0.75;
 const MAX_STORED_WORD_TIMINGS = 64;
 
+export const AUDIO_SAMPLES_PER_MS = TARGET_SAMPLE_RATE / 1000;
+export const AUDIO_BYTES_PER_SAMPLE = 2;
+export const MAX_ROLLING_AUDIO_SAMPLES = 30 * TARGET_SAMPLE_RATE; // 480,000 (~960 KB)
+export const MAX_CACHED_UTTERANCES = 10;
+export const MAX_CACHED_AUDIO_BYTES = 2 * 1024 * 1024; // 2 MB
+export const UTTERANCE_AUDIO_PADDING_MS = 250;
+export const FALLBACK_LEADING_PADDING_MS = 250;
+export const MAX_NO_PARTIAL_FALLBACK_MS = 3000;
+export const MAX_UTTERANCE_AUDIO_SAMPLES = 15 * TARGET_SAMPLE_RATE; // 240,000 (15s)
+export const MAX_CONTINUATION_AUDIO_SAMPLES = 15 * TARGET_SAMPLE_RATE; // 240,000 (15s)
+
+export interface RetainedUtteranceAudio {
+  utteranceId: string;
+  pcm: Int16Array;
+  sampleRate: number;
+  startSample: number;
+  endSample: number;
+  hasWordTimings: boolean;
+  truncated: boolean;
+  byteLength: number;
+}
+
+export type ContinuationAudioResult =
+  | {
+      available: true;
+      pcm: Int16Array;
+      sampleRate: number;
+      durationMs: number;
+      includedUtteranceIds: string[];
+      missingUtteranceIds: string[];
+      truncated: boolean;
+    }
+  | {
+      available: false;
+      reason: "empty_keys" | "audio_unavailable" | "reply_mode_isolated";
+      includedUtteranceIds: [];
+      missingUtteranceIds: string[];
+    };
+
+export interface UtteranceAudioRetainerStats {
+  totalSamplesSent: number;
+  rollingSamples: number;
+  rollingChunkCount: number;
+  cachedUtteranceCount: number;
+  cachedAudioBytes: number;
+}
+
+interface RollingPcmChunk {
+  startSample: number;
+  endSample: number;
+  pcm: Int16Array;
+}
+
+function getValidWordSampleBounds(
+  words: TurnEvent["words"] | undefined,
+): {
+  startSample: number;
+  endSample: number;
+  unpaddedStartSample: number;
+  unpaddedEndSample: number;
+} | null {
+  if (!Array.isArray(words) || words.length === 0) {
+    return null;
+  }
+
+  let minStartMs = Infinity;
+  let maxEndMs = -Infinity;
+  let validCount = 0;
+
+  for (const w of words) {
+    if (!w || typeof w.text !== "string" || !w.text.trim()) continue;
+    if (
+      typeof w.start !== "number" ||
+      !Number.isFinite(w.start) ||
+      typeof w.end !== "number" ||
+      !Number.isFinite(w.end) ||
+      w.start < 0 ||
+      w.end < w.start
+    ) {
+      continue;
+    }
+    validCount += 1;
+    if (w.start < minStartMs) minStartMs = w.start;
+    if (w.end > maxEndMs) maxEndMs = w.end;
+  }
+
+  if (validCount === 0 || !Number.isFinite(minStartMs) || !Number.isFinite(maxEndMs)) {
+    return null;
+  }
+
+  const unpaddedStartSample = Math.max(
+    0,
+    Math.floor(minStartMs * AUDIO_SAMPLES_PER_MS),
+  );
+  const unpaddedEndSample = Math.ceil(maxEndMs * AUDIO_SAMPLES_PER_MS);
+  const startSample = Math.max(
+    0,
+    Math.floor((minStartMs - UTTERANCE_AUDIO_PADDING_MS) * AUDIO_SAMPLES_PER_MS),
+  );
+  const endSample = Math.ceil(
+    (maxEndMs + UTTERANCE_AUDIO_PADDING_MS) * AUDIO_SAMPLES_PER_MS,
+  );
+  return { startSample, endSample, unpaddedStartSample, unpaddedEndSample };
+}
+
+function sliceRollingPcm(
+  chunks: RollingPcmChunk[],
+  requestedStartSample: number,
+  requestedEndSample: number,
+  maxSamples: number = MAX_UTTERANCE_AUDIO_SAMPLES,
+  requiredSpeechBounds?: { startSample: number; endSample: number } | null,
+): {
+  pcm: Int16Array;
+  startSample: number;
+  endSample: number;
+  truncated: boolean;
+} | null {
+  if (chunks.length === 0) return null;
+
+  const availableStart = chunks[0].startSample;
+  const availableEnd = chunks[chunks.length - 1].endSample;
+
+  if (requiredSpeechBounds) {
+    const reqStart = Math.max(0, Math.floor(requiredSpeechBounds.startSample));
+    const reqEnd = Math.max(
+      reqStart + 1,
+      Math.ceil(requiredSpeechBounds.endSample),
+    );
+    if (Math.min(availableEnd, reqEnd) <= Math.max(availableStart, reqStart)) {
+      return null;
+    }
+  }
+
+  let clampedStart = Math.max(availableStart, Math.floor(requestedStartSample));
+  let clampedEnd = Math.min(availableEnd, Math.ceil(requestedEndSample));
+
+  if (
+    !Number.isFinite(clampedStart) ||
+    !Number.isFinite(clampedEnd) ||
+    clampedEnd <= clampedStart
+  ) {
+    return null;
+  }
+
+  const truncated = clampedEnd - clampedStart > maxSamples;
+  if (truncated) {
+    clampedStart = clampedEnd - maxSamples;
+  }
+
+  const out = new Int16Array(clampedEnd - clampedStart);
+  for (const chunk of chunks) {
+    if (chunk.endSample <= clampedStart) continue;
+    if (chunk.startSample >= clampedEnd) break;
+    const overlapStart = Math.max(chunk.startSample, clampedStart);
+    const overlapEnd = Math.min(chunk.endSample, clampedEnd);
+    const srcOffset = overlapStart - chunk.startSample;
+    const dstOffset = overlapStart - clampedStart;
+    out.set(
+      chunk.pcm.subarray(srcOffset, srcOffset + (overlapEnd - overlapStart)),
+      dstOffset,
+    );
+  }
+
+  return {
+    pcm: out,
+    startSample: clampedStart,
+    endSample: clampedEnd,
+    truncated,
+  };
+}
+
+export interface UtteranceAudioRetainerOptions {
+  maxRollingSamples?: number;
+  maxCachedUtterances?: number;
+  maxCachedBytes?: number;
+  maxUtteranceSamples?: number;
+  maxContinuationSamples?: number;
+}
+
+/**
+ * Volatile in-memory retainer for mono 16 kHz PCM16 microphone audio.
+ * Maintains a rolling session ring buffer and a bounded per-utterance cache
+ * without mutating or detaching buffers transmitted to AssemblyAI.
+ */
+export function createUtteranceAudioRetainer(
+  options?: UtteranceAudioRetainerOptions,
+) {
+  const maxRollingSamples =
+    options?.maxRollingSamples ?? MAX_ROLLING_AUDIO_SAMPLES;
+  const maxCachedUtterances =
+    options?.maxCachedUtterances ?? MAX_CACHED_UTTERANCES;
+  const maxCachedBytes = options?.maxCachedBytes ?? MAX_CACHED_AUDIO_BYTES;
+  const maxUtteranceSamples =
+    options?.maxUtteranceSamples ?? MAX_UTTERANCE_AUDIO_SAMPLES;
+  const maxContinuationSamples =
+    options?.maxContinuationSamples ?? MAX_CONTINUATION_AUDIO_SAMPLES;
+
+  let totalSamplesSent = 0;
+  let rollingSamples = 0;
+  let rollingChunks: RollingPcmChunk[] = [];
+  const turnStartSamples = new Map<number, number>();
+  let lastFinalizedUnpaddedEndSample = 0;
+
+  const utteranceCache = new Map<string, RetainedUtteranceAudio>();
+  let cachedAudioBytes = 0;
+
+  function resetActiveCaptureState(): void {
+    totalSamplesSent = 0;
+    rollingSamples = 0;
+    rollingChunks = [];
+    turnStartSamples.clear();
+    lastFinalizedUnpaddedEndSample = 0;
+  }
+
+  function evictCacheToLimits(): void {
+    while (
+      utteranceCache.size > maxCachedUtterances ||
+      cachedAudioBytes > maxCachedBytes
+    ) {
+      const oldestKey = utteranceCache.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      const oldest = utteranceCache.get(oldestKey);
+      utteranceCache.delete(oldestKey);
+      if (oldest) {
+        cachedAudioBytes = Math.max(0, cachedAudioBytes - oldest.byteLength);
+      }
+    }
+  }
+
+  function storeUtteranceEntry(entry: RetainedUtteranceAudio): void {
+    if (entry.byteLength <= 0 || entry.byteLength > maxCachedBytes) {
+      return;
+    }
+    const existing = utteranceCache.get(entry.utteranceId);
+    if (existing) {
+      cachedAudioBytes = Math.max(0, cachedAudioBytes - existing.byteLength);
+      utteranceCache.set(entry.utteranceId, entry);
+      cachedAudioBytes += entry.byteLength;
+    } else {
+      utteranceCache.set(entry.utteranceId, entry);
+      cachedAudioBytes += entry.byteLength;
+    }
+    evictCacheToLimits();
+  }
+
+  return {
+    appendChunk(pcmBuffer: ArrayBufferLike, retainAudio = true): void {
+      const sampleCount = Math.floor(
+        pcmBuffer.byteLength / AUDIO_BYTES_PER_SAMPLE,
+      );
+      if (sampleCount <= 0) return;
+
+      const startSample = totalSamplesSent;
+      const endSample = startSample + sampleCount;
+      totalSamplesSent = endSample;
+
+      if (!retainAudio) {
+        return;
+      }
+
+      const pcmCopy = new Int16Array(pcmBuffer.slice(0));
+      rollingChunks.push({ startSample, endSample, pcm: pcmCopy });
+      rollingSamples += pcmCopy.length;
+
+      while (rollingSamples > maxRollingSamples && rollingChunks.length > 0) {
+        const evicted = rollingChunks.shift()!;
+        rollingSamples -= evicted.pcm.length;
+      }
+    },
+
+    recordTurnActivity(
+      turn: Pick<TurnEvent, "turn_order" | "transcript" | "end_of_turn">,
+    ): void {
+      if (turn.end_of_turn) return;
+      const text = turn.transcript?.trim() ?? "";
+      if (!text) return;
+      if (!turnStartSamples.has(turn.turn_order)) {
+        turnStartSamples.set(
+          turn.turn_order,
+          Math.max(lastFinalizedUnpaddedEndSample, totalSamplesSent),
+        );
+      }
+    },
+
+    discardTurnTracking(turnOrder: number): void {
+      turnStartSamples.delete(turnOrder);
+    },
+
+    finalizeTurnAudio(
+      utteranceId: string,
+      turn: Pick<TurnEvent, "turn_order" | "transcript" | "end_of_turn"> & {
+        words?: TurnEvent["words"];
+      },
+      retainAudio = true,
+    ): RetainedUtteranceAudio | null {
+      const text = turn.transcript?.trim() ?? "";
+      const trackedStart = turnStartSamples.get(turn.turn_order);
+      turnStartSamples.delete(turn.turn_order);
+
+      if (!turn.end_of_turn || !text || !retainAudio) {
+        return null;
+      }
+
+      const wordBounds = getValidWordSampleBounds(turn.words);
+      const hasWordTimings = wordBounds !== null;
+      const existing = utteranceCache.get(utteranceId);
+
+      if (existing) {
+        if (existing.hasWordTimings || !hasWordTimings) {
+          return existing;
+        }
+        const upgraded = sliceRollingPcm(
+          rollingChunks,
+          wordBounds.startSample,
+          wordBounds.endSample,
+          maxUtteranceSamples,
+          {
+            startSample: wordBounds.unpaddedStartSample,
+            endSample: wordBounds.unpaddedEndSample,
+          },
+        );
+        if (!upgraded) {
+          return existing;
+        }
+        const updatedEntry: RetainedUtteranceAudio = {
+          utteranceId,
+          pcm: upgraded.pcm,
+          sampleRate: TARGET_SAMPLE_RATE,
+          startSample: upgraded.startSample,
+          endSample: upgraded.endSample,
+          hasWordTimings: true,
+          truncated: upgraded.truncated,
+          byteLength: upgraded.pcm.byteLength,
+        };
+        storeUtteranceEntry(updatedEntry);
+        return updatedEntry;
+      }
+
+      let requestedStart: number;
+      let requestedEnd: number;
+
+      if (wordBounds) {
+        requestedStart = wordBounds.startSample;
+        requestedEnd = wordBounds.endSample;
+        lastFinalizedUnpaddedEndSample = Math.max(
+          lastFinalizedUnpaddedEndSample,
+          wordBounds.unpaddedEndSample,
+        );
+      } else {
+        const leadingPadSamples =
+          FALLBACK_LEADING_PADDING_MS * AUDIO_SAMPLES_PER_MS;
+        const noPartialWindowSamples =
+          MAX_NO_PARTIAL_FALLBACK_MS * AUDIO_SAMPLES_PER_MS;
+        const fallbackFloor = Math.max(
+          0,
+          lastFinalizedUnpaddedEndSample,
+        );
+        requestedStart =
+          trackedStart !== undefined
+            ? Math.max(fallbackFloor, trackedStart - leadingPadSamples)
+            : Math.max(fallbackFloor, totalSamplesSent - noPartialWindowSamples);
+        requestedEnd = totalSamplesSent;
+        lastFinalizedUnpaddedEndSample = Math.max(
+          lastFinalizedUnpaddedEndSample,
+          totalSamplesSent,
+        );
+      }
+
+      const sliced = sliceRollingPcm(
+        rollingChunks,
+        requestedStart,
+        requestedEnd,
+        maxUtteranceSamples,
+        wordBounds
+          ? {
+              startSample: wordBounds.unpaddedStartSample,
+              endSample: wordBounds.unpaddedEndSample,
+            }
+          : null,
+      );
+      if (!sliced) {
+        return null;
+      }
+
+      const entry: RetainedUtteranceAudio = {
+        utteranceId,
+        pcm: sliced.pcm,
+        sampleRate: TARGET_SAMPLE_RATE,
+        startSample: sliced.startSample,
+        endSample: sliced.endSample,
+        hasWordTimings,
+        truncated: sliced.truncated,
+        byteLength: sliced.pcm.byteLength,
+      };
+      storeUtteranceEntry(entry);
+      return entry;
+    },
+
+    getUtteranceAudio(utteranceId: string): Int16Array | null {
+      return utteranceCache.get(utteranceId)?.pcm ?? null;
+    },
+
+    getUtteranceEntry(utteranceId: string): RetainedUtteranceAudio | null {
+      return utteranceCache.get(utteranceId) ?? null;
+    },
+
+    getContinuationGroupAudio(
+      utteranceIds: readonly string[],
+    ): ContinuationAudioResult {
+      const seen = new Set<string>();
+      const orderedIds: string[] = [];
+      for (const id of utteranceIds) {
+        if (typeof id !== "string" || !id || seen.has(id)) continue;
+        seen.add(id);
+        orderedIds.push(id);
+      }
+
+      if (orderedIds.length === 0) {
+        return {
+          available: false,
+          reason: "empty_keys",
+          includedUtteranceIds: [],
+          missingUtteranceIds: [],
+        };
+      }
+
+      const found: RetainedUtteranceAudio[] = [];
+      const missingUtteranceIds: string[] = [];
+
+      for (const id of orderedIds) {
+        const entry = utteranceCache.get(id);
+        if (entry && entry.pcm.length > 0) {
+          found.push(entry);
+        } else {
+          missingUtteranceIds.push(id);
+        }
+      }
+
+      if (found.length === 0) {
+        return {
+          available: false,
+          reason: "audio_unavailable",
+          includedUtteranceIds: [],
+          missingUtteranceIds,
+        };
+      }
+
+      let totalSamples = 0;
+      for (const item of found) {
+        totalSamples += item.pcm.length;
+      }
+
+      const truncated =
+        totalSamples > maxContinuationSamples ||
+        found.some((item) => item.truncated);
+      const targetLength = Math.min(totalSamples, maxContinuationSamples);
+      const combined = new Int16Array(targetLength);
+      const includedUtteranceIds: string[] = [];
+
+      let offset = 0;
+      for (const item of found) {
+        if (offset >= targetLength) {
+          missingUtteranceIds.push(item.utteranceId);
+          continue;
+        }
+        const remaining = targetLength - offset;
+        const copyCount = Math.min(item.pcm.length, remaining);
+        combined.set(item.pcm.subarray(0, copyCount), offset);
+        offset += copyCount;
+        includedUtteranceIds.push(item.utteranceId);
+      }
+
+      return {
+        available: true,
+        pcm: combined,
+        sampleRate: TARGET_SAMPLE_RATE,
+        durationMs: Math.round(combined.length / AUDIO_SAMPLES_PER_MS),
+        includedUtteranceIds,
+        missingUtteranceIds,
+        truncated,
+      };
+    },
+
+    getStats(): UtteranceAudioRetainerStats {
+      return {
+        totalSamplesSent,
+        rollingSamples,
+        rollingChunkCount: rollingChunks.length,
+        cachedUtteranceCount: utteranceCache.size,
+        cachedAudioBytes,
+      };
+    },
+
+    resetActiveCapture(): void {
+      resetActiveCaptureState();
+    },
+
+    clear(): void {
+      resetActiveCaptureState();
+      utteranceCache.clear();
+      cachedAudioBytes = 0;
+    },
+  };
+}
+
+export type UtteranceAudioRetainer = ReturnType<typeof createUtteranceAudioRetainer>;
+
+export interface UseSpeechTranscriptionOptions {
+  shouldRetainUtteranceAudio?: () => boolean;
+}
+
 function roundConfidence(value: number): number {
   return Math.round(Math.max(0, Math.min(1, value)) * 1000) / 1000;
 }
@@ -224,7 +735,9 @@ function mapStreamingError(message: string, code?: number): TranscriptionError {
   };
 }
 
-export function useSpeechTranscription() {
+export function useSpeechTranscription(
+  options?: UseSpeechTranscriptionOptions,
+) {
   const [status, setStatus] = useState<ListeningStatus>("idle");
   const [isMicActive, setIsMicActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -240,6 +753,14 @@ export function useSpeechTranscription() {
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const transcriberRef = useRef<StreamingTranscriber | null>(null);
   const intentionalCloseRef = useRef(false);
+  const audioRetainerRef = useRef<UtteranceAudioRetainer>(
+    createUtteranceAudioRetainer(),
+  );
+  const shouldRetainUtteranceAudioRef = useRef<() => boolean>(
+    options?.shouldRetainUtteranceAudio ?? (() => true),
+  );
+  shouldRetainUtteranceAudioRef.current =
+    options?.shouldRetainUtteranceAudio ?? (() => true);
 
   const updateStatus = useCallback((next: ListeningStatus) => {
     statusRef.current = next;
@@ -319,6 +840,7 @@ export function useSpeechTranscription() {
       }
     }
 
+    audioRetainerRef.current.resetActiveCapture();
     setPartialTranscript("");
     updateStatus("idle");
   }, [releaseAudioCapture, updateStatus]);
@@ -346,6 +868,7 @@ export function useSpeechTranscription() {
 
     const mySessionId = ++sessionIdRef.current;
     intentionalCloseRef.current = false;
+    audioRetainerRef.current.resetActiveCapture();
     setError(null);
     setPartialTranscript("");
     updateStatus("requesting_permission");
@@ -439,14 +962,25 @@ export function useSpeechTranscription() {
       const text = turn.transcript?.trim() ?? "";
 
       if (!turn.end_of_turn) {
+        if (shouldRetainUtteranceAudioRef.current()) {
+          audioRetainerRef.current.recordTurnActivity(turn);
+        }
         setPartialTranscript(text);
         return;
       }
 
       setPartialTranscript("");
-      if (!text) return;
+      if (!text) {
+        audioRetainerRef.current.discardTurnTracking(turn.turn_order);
+        return;
+      }
 
       const utteranceId = `${mySessionId}:${turn.turn_order}`;
+      audioRetainerRef.current.finalizeTurnAudio(
+        utteranceId,
+        turn,
+        shouldRetainUtteranceAudioRef.current(),
+      );
       const acousticMetadata = extractTurnAcousticMetadata(turn);
       setUtterances((prev) => {
         const existingIdx = prev.findIndex((item) => item.id === utteranceId);
@@ -482,6 +1016,7 @@ export function useSpeechTranscription() {
       const code = (streamErr as Error & { code?: number }).code;
       intentionalCloseRef.current = true;
       await releaseAudioCapture();
+      audioRetainerRef.current.resetActiveCapture();
       try {
         await transcriber.close(false);
       } catch {
@@ -504,6 +1039,7 @@ export function useSpeechTranscription() {
       }
 
       await releaseAudioCapture();
+      audioRetainerRef.current.resetActiveCapture();
       setPartialTranscript("");
 
       if (code !== 1000) {
@@ -609,6 +1145,14 @@ export function useSpeechTranscription() {
         }
         setMicLevel(event.data.level);
         try {
+          audioRetainerRef.current.appendChunk(
+            event.data.pcm,
+            shouldRetainUtteranceAudioRef.current(),
+          );
+        } catch {
+          // Never allow audio retention errors to disrupt streaming transcription
+        }
+        try {
           transcriber.sendAudio(event.data.pcm);
         } catch {
           // Socket close/error listeners handle stream termination
@@ -637,6 +1181,7 @@ export function useSpeechTranscription() {
     } catch (err) {
       intentionalCloseRef.current = true;
       await releaseAudioCapture();
+      audioRetainerRef.current.resetActiveCapture();
       try {
         await transcriber.close(false);
       } catch {
@@ -660,6 +1205,7 @@ export function useSpeechTranscription() {
   }, [releaseAudioCapture, stopListening, updateStatus]);
 
   const clearTranscript = useCallback(() => {
+    audioRetainerRef.current.clear();
     setPartialTranscript("");
     setUtterances([]);
   }, []);
@@ -671,11 +1217,35 @@ export function useSpeechTranscription() {
     }
   }, [updateStatus]);
 
+  const getUtteranceAudio = useCallback((utteranceId: string): Int16Array | null => {
+    if (!shouldRetainUtteranceAudioRef.current()) {
+      return null;
+    }
+    return audioRetainerRef.current.getUtteranceAudio(utteranceId);
+  }, []);
+
+  const getContinuationGroupAudio = useCallback(
+    (utteranceIds: readonly string[]): ContinuationAudioResult => {
+      if (!shouldRetainUtteranceAudioRef.current()) {
+        return {
+          available: false,
+          reason: "reply_mode_isolated",
+          includedUtteranceIds: [],
+          missingUtteranceIds: [...utteranceIds],
+        };
+      }
+      return audioRetainerRef.current.getContinuationGroupAudio(utteranceIds);
+    },
+    [],
+  );
+
   useEffect(() => {
+    const retainer = audioRetainerRef.current;
     return () => {
       intentionalCloseRef.current = true;
       sessionIdRef.current += 1;
       void releaseAudioCapture();
+      retainer.clear();
       const transcriber = transcriberRef.current;
       transcriberRef.current = null;
       if (transcriber) {
@@ -695,5 +1265,7 @@ export function useSpeechTranscription() {
     stopListening,
     clearTranscript,
     dismissError,
+    getUtteranceAudio,
+    getContinuationGroupAudio,
   };
 }

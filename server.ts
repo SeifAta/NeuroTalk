@@ -7,10 +7,19 @@ import {
   generateContextSuggestions,
   SuggestionServiceError,
 } from "./server/suggestionService.ts";
+import {
+  DEFAULT_PHONEME_TIMEOUT_MS,
+  getSharedPhonemeService,
+  MAX_PHONEME_BYTES,
+  PHONEME_SAMPLE_RATE,
+  validatePcm16Audio,
+  type PhonemeService,
+} from "./server/phonemeService.ts";
 import { SERVER_BOOT_ID, SERVER_STARTED_AT } from "./server/versionInfo.ts";
 import type {
   ConversationContextSummary,
   ConversationTurn,
+  PhoneticEvidence,
   SuggestionMode,
   SuggestionRequestPayload,
 } from "./src/types/suggestions.ts";
@@ -505,6 +514,140 @@ function validateTurnStrict(
   };
 }
 
+const MAX_PHONETIC_IPA_LENGTH = 1200;
+const MAX_PHONETIC_TOKEN_COUNT = 600;
+const MAX_PHONETIC_SOURCE_LENGTH = 120;
+const MAX_PHONETIC_NOTE_LENGTH = 300;
+const MAX_UTTERANCE_IDS = 24;
+const MAX_UTTERANCE_ID_LENGTH = 80;
+
+function validatePhoneticEvidenceStrict(
+  raw: unknown,
+): ValidationResult<PhoneticEvidence | undefined> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined };
+  }
+
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence must be a JSON object when provided.",
+    };
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.ipaSequence !== "string" ||
+    !candidate.ipaSequence.trim()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence.ipaSequence must be a non-empty string.",
+    };
+  }
+  const ipaSequence = candidate.ipaSequence.trim();
+  if (ipaSequence.length > MAX_PHONETIC_IPA_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `phoneticEvidence.ipaSequence exceeds ${MAX_PHONETIC_IPA_LENGTH} characters.`,
+    };
+  }
+
+  if (
+    typeof candidate.tokenCount !== "number" ||
+    !Number.isInteger(candidate.tokenCount) ||
+    candidate.tokenCount < 1 ||
+    candidate.tokenCount > MAX_PHONETIC_TOKEN_COUNT
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: `phoneticEvidence.tokenCount must be an integer between 1 and ${MAX_PHONETIC_TOKEN_COUNT}.`,
+    };
+  }
+
+  if (
+    typeof candidate.sampleDurationMs !== "number" ||
+    !Number.isFinite(candidate.sampleDurationMs) ||
+    candidate.sampleDurationMs <= 0 ||
+    candidate.sampleDurationMs > 15000
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence.sampleDurationMs must be between 1 and 15000.",
+    };
+  }
+
+  if (typeof candidate.truncated !== "boolean") {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence.truncated must be a boolean.",
+    };
+  }
+
+  if (typeof candidate.source !== "string" || !candidate.source.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence.source must be a non-empty string.",
+    };
+  }
+  const source = candidate.source.trim();
+  if (source.length > MAX_PHONETIC_SOURCE_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `phoneticEvidence.source exceeds ${MAX_PHONETIC_SOURCE_LENGTH} characters.`,
+    };
+  }
+
+  if (
+    typeof candidate.confidenceNote !== "string" ||
+    !candidate.confidenceNote.trim()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: "phoneticEvidence.confidenceNote must be a non-empty string.",
+    };
+  }
+  const confidenceNote = candidate.confidenceNote.trim();
+  if (confidenceNote.length > MAX_PHONETIC_NOTE_LENGTH) {
+    return {
+      ok: false,
+      status: 400,
+      code: "PAYLOAD_TOO_LARGE",
+      error: `phoneticEvidence.confidenceNote exceeds ${MAX_PHONETIC_NOTE_LENGTH} characters.`,
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      ipaSequence,
+      tokenCount: candidate.tokenCount,
+      sampleDurationMs: Math.round(candidate.sampleDurationMs),
+      truncated: candidate.truncated,
+      source,
+      confidenceNote,
+    },
+  };
+}
+
 export function validateSuggestionPayload(
   rawBody: unknown,
 ): ValidationResult<SuggestionRequestPayload> {
@@ -612,6 +755,11 @@ export function validateSuggestionPayload(
     };
   }
 
+  const phoneticResult = validatePhoneticEvidenceStrict(body.phoneticEvidence);
+  if (!phoneticResult.ok) {
+    return phoneticResult;
+  }
+
   return {
     ok: true,
     value: {
@@ -621,6 +769,9 @@ export function validateSuggestionPayload(
       activePartialText,
       previousContextSummary: summaryResult.value,
       forceSuggest: body.forceSuggest === true,
+      ...(mode === "reconstruct" && phoneticResult.value
+        ? { phoneticEvidence: phoneticResult.value }
+        : {}),
     },
   };
 }
@@ -631,11 +782,14 @@ export function toProxySafeSuggestionErrorStatus(status: number): number {
 
 export interface CreateApiAppOptions {
   suggestionGenerator?: typeof generateContextSuggestions;
+  phonemeService?: PhonemeService;
 }
 
 export function createApiApp(options?: CreateApiAppOptions): express.Express {
   const suggestionGenerator =
     options?.suggestionGenerator ?? generateContextSuggestions;
+  const resolvePhonemeService = () =>
+    options?.phonemeService ?? getSharedPhonemeService();
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "100kb" }));
@@ -718,6 +872,227 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
       });
     }
   });
+
+  app.post(
+    "/api/phonemes",
+    express.raw({
+      type: "application/octet-stream",
+      limit: "512kb",
+    }),
+    async (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+
+      if (!req.is("application/octet-stream")) {
+        res.status(415).json({
+          error: "Content-Type must be application/octet-stream.",
+          code: "UNSUPPORTED_MEDIA_TYPE",
+        });
+        return;
+      }
+
+      const rawTurnKey = req.header("x-turn-key");
+      const turnKey = typeof rawTurnKey === "string" ? rawTurnKey.trim() : "";
+      if (!turnKey) {
+        res.status(400).json({
+          error: "X-Turn-Key header is required.",
+          code: "INVALID_REQUEST_ID",
+        });
+        return;
+      }
+      if (turnKey.length > MAX_TURN_KEY_LENGTH) {
+        res.status(400).json({
+          error: `X-Turn-Key exceeds ${MAX_TURN_KEY_LENGTH} characters.`,
+          code: "PAYLOAD_TOO_LARGE",
+        });
+        return;
+      }
+
+      const rawUtteranceIds = req.header("x-utterance-ids");
+      const utteranceIds: string[] = [];
+      if (rawUtteranceIds !== undefined) {
+        const parts = rawUtteranceIds
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        if (parts.length > MAX_UTTERANCE_IDS) {
+          res.status(400).json({
+            error: `X-Utterance-Ids exceeds ${MAX_UTTERANCE_IDS} entries.`,
+            code: "PAYLOAD_TOO_LARGE",
+          });
+          return;
+        }
+        for (const id of parts) {
+          if (id.length > MAX_UTTERANCE_ID_LENGTH) {
+            res.status(400).json({
+              error: `Utterance ID exceeds ${MAX_UTTERANCE_ID_LENGTH} characters.`,
+              code: "PAYLOAD_TOO_LARGE",
+            });
+            return;
+          }
+          utteranceIds.push(id);
+        }
+      }
+
+      const rawSampleRate = req.header("x-audio-sample-rate");
+      const parsedSampleRate =
+        typeof rawSampleRate === "string" ? Number(rawSampleRate.trim()) : NaN;
+      if (
+        !Number.isInteger(parsedSampleRate) ||
+        parsedSampleRate !== PHONEME_SAMPLE_RATE
+      ) {
+        res.status(400).json({
+          error: `X-Audio-Sample-Rate header must be ${PHONEME_SAMPLE_RATE}.`,
+          code: "INVALID_SAMPLE_RATE",
+        });
+        return;
+      }
+
+      const rawTruncated = req.header("x-audio-truncated");
+      const normalizedTruncated =
+        typeof rawTruncated === "string" ? rawTruncated.trim().toLowerCase() : "";
+      if (normalizedTruncated !== "true" && normalizedTruncated !== "false") {
+        res.status(400).json({
+          error: 'X-Audio-Truncated header must be "true" or "false".',
+          code: "INVALID_TRUNCATION_METADATA",
+        });
+        return;
+      }
+      const truncated = normalizedTruncated === "true";
+
+      const rawTimeout = req.header("x-phoneme-timeout-ms");
+      let timeoutMs = DEFAULT_PHONEME_TIMEOUT_MS;
+      if (rawTimeout !== undefined) {
+        const parsedTimeout = Number(rawTimeout.trim());
+        if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+          res.status(400).json({
+            error: "X-Phoneme-Timeout-Ms must be a positive number.",
+            code: "INVALID_PAYLOAD",
+          });
+          return;
+        }
+        timeoutMs = Math.min(
+          DEFAULT_PHONEME_TIMEOUT_MS,
+          Math.max(50, Math.round(parsedTimeout)),
+        );
+      }
+
+      const pcmBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const pcmValidation = validatePcm16Audio(pcmBody, parsedSampleRate);
+      if (!pcmValidation.ok) {
+        res.status(pcmValidation.status).json({
+          error: pcmValidation.error,
+          code: pcmValidation.code,
+        });
+        return;
+      }
+
+      if (pcmBody.byteLength > MAX_PHONEME_BYTES) {
+        res.status(400).json({
+          error: "Audio exceeds maximum 15-second duration.",
+          code: "AUDIO_TOO_LONG",
+        });
+        return;
+      }
+
+      const abortController = new AbortController();
+      let responseCompleted = false;
+
+      const cleanupDisconnectListeners = () => {
+        res.off("finish", onResponseFinish);
+        res.off("close", onResponseClose);
+        req.off("aborted", onRequestAborted);
+      };
+
+      const abortIfIncomplete = () => {
+        if (
+          responseCompleted ||
+          res.writableFinished ||
+          res.writableEnded ||
+          abortController.signal.aborted
+        ) {
+          return;
+        }
+        abortController.abort(new Error("Client disconnected"));
+      };
+
+      function onResponseFinish() {
+        responseCompleted = true;
+        cleanupDisconnectListeners();
+      }
+
+      function onResponseClose() {
+        abortIfIncomplete();
+        cleanupDisconnectListeners();
+      }
+
+      function onRequestAborted() {
+        abortIfIncomplete();
+        cleanupDisconnectListeners();
+      }
+
+      res.once("finish", onResponseFinish);
+      res.once("close", onResponseClose);
+      req.once("aborted", onRequestAborted);
+
+      if (res.destroyed || req.destroyed) {
+        abortIfIncomplete();
+        cleanupDisconnectListeners();
+        return;
+      }
+
+      try {
+        const result = await resolvePhonemeService().analyzePcm(pcmBody, {
+          sampleRate: parsedSampleRate,
+          truncated,
+          timeoutMs,
+          signal: abortController.signal,
+        });
+
+        if (
+          abortController.signal.aborted ||
+          res.destroyed ||
+          res.writableEnded
+        ) {
+          return;
+        }
+
+        responseCompleted = true;
+        cleanupDisconnectListeners();
+
+        if (!result.ok) {
+          res.status(result.status).json({
+            error: result.error,
+            code: result.code,
+          });
+          return;
+        }
+
+        if (!result.available) {
+          res.json({
+            available: false,
+            reason: result.reason,
+            turnKey,
+            utteranceIds,
+            sampleDurationMs: result.sampleDurationMs,
+            truncated: result.truncated,
+            inferenceMs: result.inferenceMs,
+            phoneticEvidence: null,
+          });
+          return;
+        }
+
+        res.json({
+          available: true,
+          turnKey,
+          utteranceIds,
+          inferenceMs: result.inferenceMs,
+          phoneticEvidence: result.phoneticEvidence,
+        });
+      } finally {
+        cleanupDisconnectListeners();
+      }
+    },
+  );
 
   app.post("/api/suggestions", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -923,6 +1298,8 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`NeuroTalk server listening on http://localhost:${PORT}`);
+    // Non-blocking background warmup of persistent phonetic worker
+    void getSharedPhonemeService().warmup();
   });
 }
 

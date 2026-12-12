@@ -57,6 +57,15 @@ export interface SuggestedResponse {
   relevanceScore: number;
 }
 
+export interface PhoneticEvidence {
+  ipaSequence: string;
+  tokenCount: number;
+  sampleDurationMs: number;
+  truncated: boolean;
+  source: string;
+  confidenceNote: string;
+}
+
 export interface SuggestionRequestPayload {
   mode?: SuggestionMode;
   history: ConversationTurn[];
@@ -64,6 +73,7 @@ export interface SuggestionRequestPayload {
   activePartialText?: string;
   previousContextSummary?: ConversationContextSummary | null;
   forceSuggest?: boolean;
+  phoneticEvidence?: PhoneticEvidence;
 }
 
 export interface SuggestionApiResponse {

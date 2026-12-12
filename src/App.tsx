@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -74,6 +74,8 @@ function ErrorCategoryIcon({
 }
 
 export default function App() {
+  const retainUtteranceAudioRef = useRef(true);
+
   const {
     status,
     isMicActive,
@@ -85,7 +87,10 @@ export default function App() {
     stopListening,
     clearTranscript,
     dismissError,
-  } = useSpeechTranscription();
+    getContinuationGroupAudio,
+  } = useSpeechTranscription({
+    shouldRetainUtteranceAudio: () => retainUtteranceAudioRef.current,
+  });
 
   const {
     mode,
@@ -124,7 +129,10 @@ export default function App() {
     utterances,
     partialTranscript,
     listeningStatus: status,
+    getContinuationGroupAudio,
   });
+
+  retainUtteranceAudioRef.current = mode === "reconstruct";
 
   const handleClearAll = () => {
     clearTranscript();

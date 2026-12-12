@@ -7,6 +7,7 @@ import type {
   ConversationTurn,
   EarlyOpportunitySignal,
   OpportunityAssessment,
+  PhoneticEvidence,
   ReconstructedTurnReplacements,
   ReconstructionUncertaintyLevel,
   SpeakerRoleOverrides,
@@ -41,6 +42,8 @@ import {
   type RecentEvaluatedUnit,
 } from "../utils/transcriptProcessing";
 
+import type { ContinuationAudioResult } from "./useSpeechTranscription";
+
 export const EARLY_ASSESSMENT_DEBOUNCE_MS = 450;
 
 export function shouldFlushBufferOnListeningTransition(
@@ -54,10 +57,236 @@ export function shouldFlushBufferOnListeningTransition(
   );
 }
 
+export function retrieveTurnAudioForMode({
+  mode,
+  targetTurn,
+  getContinuationGroupAudio,
+}: {
+  mode: SuggestionMode;
+  targetTurn: SuggestionTargetTurn | null | undefined;
+  getContinuationGroupAudio?: (
+    utteranceIds: readonly string[],
+  ) => ContinuationAudioResult;
+}): ContinuationAudioResult {
+  const utteranceIds =
+    targetTurn?.contributingTurnKeys && targetTurn.contributingTurnKeys.length > 0
+      ? targetTurn.contributingTurnKeys
+      : targetTurn?.turnKey
+        ? [targetTurn.turnKey]
+        : [];
+
+  if (mode !== "reconstruct") {
+    return {
+      available: false,
+      reason: "reply_mode_isolated",
+      includedUtteranceIds: [],
+      missingUtteranceIds: [...utteranceIds],
+    };
+  }
+
+  if (utteranceIds.length === 0) {
+    return {
+      available: false,
+      reason: "empty_keys",
+      includedUtteranceIds: [],
+      missingUtteranceIds: [],
+    };
+  }
+
+  if (!getContinuationGroupAudio) {
+    return {
+      available: false,
+      reason: "audio_unavailable",
+      includedUtteranceIds: [],
+      missingUtteranceIds: [...utteranceIds],
+    };
+  }
+
+  return getContinuationGroupAudio(utteranceIds);
+}
+
+export const CLIENT_SUGGESTION_TOTAL_BUDGET_MS = 12000;
+export const MAX_PHONEME_CLIENT_WAIT_MS = 6500;
+export const MIN_GEMINI_RESERVE_MS = 5500;
+const MAX_PHONEME_CACHE_ENTRIES = 24;
+
+export function computePhonemeWaitBudgetMs(
+  overallDeadlineMs: number,
+  nowMs: number = Date.now(),
+): number {
+  const remainingOverall = Math.max(0, overallDeadlineMs - nowMs);
+  const availableForPhonemes = Math.max(
+    0,
+    remainingOverall - MIN_GEMINI_RESERVE_MS,
+  );
+  return Math.min(MAX_PHONEME_CLIENT_WAIT_MS, availableForPhonemes);
+}
+
+export function buildPhonemeCacheKey(
+  turnKey: string,
+  includedUtteranceIds: readonly string[],
+  pcmByteLength: number,
+  truncated: boolean,
+): string {
+  return `${turnKey}::${includedUtteranceIds.join(",")}::${pcmByteLength}::${truncated ? 1 : 0}`;
+}
+
+export async function resolvePhoneticEvidenceForTurn({
+  mode,
+  targetTurn,
+  getContinuationGroupAudio,
+  cache,
+  parentSignal,
+  overallDeadlineMs = Date.now() + CLIENT_SUGGESTION_TOTAL_BUDGET_MS,
+  fetchFn = fetch,
+}: {
+  mode: SuggestionMode;
+  targetTurn: SuggestionTargetTurn | null | undefined;
+  getContinuationGroupAudio?: (
+    utteranceIds: readonly string[],
+  ) => ContinuationAudioResult;
+  cache?: Map<string, PhoneticEvidence | null>;
+  parentSignal?: AbortSignal;
+  overallDeadlineMs?: number;
+  fetchFn?: typeof fetch;
+}): Promise<PhoneticEvidence | undefined> {
+  if (mode !== "reconstruct" || parentSignal?.aborted || !targetTurn) {
+    return undefined;
+  }
+
+  const audioResult = retrieveTurnAudioForMode({
+    mode,
+    targetTurn,
+    getContinuationGroupAudio,
+  });
+
+  if (
+    !audioResult.available ||
+    audioResult.pcm.length === 0 ||
+    audioResult.sampleRate !== 16000 ||
+    audioResult.durationMs <= 0
+  ) {
+    return undefined;
+  }
+
+  const cacheKey = buildPhonemeCacheKey(
+    targetTurn.turnKey,
+    audioResult.includedUtteranceIds,
+    audioResult.pcm.byteLength,
+    audioResult.truncated,
+  );
+  if (cache?.has(cacheKey)) {
+    return cache.get(cacheKey) ?? undefined;
+  }
+
+  const budgetMs = computePhonemeWaitBudgetMs(overallDeadlineMs);
+  if (budgetMs < 200) {
+    return undefined;
+  }
+
+  const localController = new AbortController();
+  let timedOut = false;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const onParentAbort = () => {
+    localController.abort(parentSignal?.reason);
+  };
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+
+  timeoutId = setTimeout(() => {
+    timedOut = true;
+    localController.abort(new Error("Phonetic timeout budget reached"));
+  }, budgetMs);
+
+  try {
+    const pcmArrayBuffer: ArrayBuffer =
+      audioResult.pcm.buffer instanceof ArrayBuffer &&
+      audioResult.pcm.byteOffset === 0 &&
+      audioResult.pcm.byteLength === audioResult.pcm.buffer.byteLength
+        ? audioResult.pcm.buffer
+        : audioResult.pcm.slice().buffer;
+
+    const response = await fetchFn("/api/phonemes", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Turn-Key": targetTurn.turnKey,
+        "X-Utterance-Ids": audioResult.includedUtteranceIds.join(","),
+        "X-Audio-Sample-Rate": String(audioResult.sampleRate),
+        "X-Audio-Truncated": String(Boolean(audioResult.truncated)),
+        "X-Phoneme-Timeout-Ms": String(Math.round(budgetMs)),
+      },
+      cache: "no-store",
+      redirect: "manual",
+      signal: localController.signal,
+      body: pcmArrayBuffer,
+    });
+
+    if (parentSignal?.aborted || timedOut || !response.ok) {
+      return undefined;
+    }
+
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType && !contentType.includes("application/json")) {
+      return undefined;
+    }
+
+    const parsed = (await response.json()) as {
+      available?: boolean;
+      reason?: string;
+      phoneticEvidence?: PhoneticEvidence | null;
+    };
+
+    if (parentSignal?.aborted || timedOut) {
+      return undefined;
+    }
+
+    if (
+      parsed?.available === true &&
+      parsed.phoneticEvidence &&
+      typeof parsed.phoneticEvidence.ipaSequence === "string" &&
+      parsed.phoneticEvidence.ipaSequence.trim().length > 0
+    ) {
+      if (cache) {
+        if (cache.size >= MAX_PHONEME_CACHE_ENTRIES) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) {
+            cache.delete(oldestKey);
+          }
+        }
+        cache.set(cacheKey, parsed.phoneticEvidence);
+      }
+      return parsed.phoneticEvidence;
+    }
+
+    if (parsed?.available === false && parsed.reason === "empty_output" && cache) {
+      if (cache.size >= MAX_PHONEME_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+          cache.delete(oldestKey);
+        }
+      }
+      cache.set(cacheKey, null);
+    }
+
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
 interface UseResponseSuggestionsParams {
   utterances: FinalizedUtterance[];
   partialTranscript: string;
   listeningStatus?: ListeningStatus;
+  getContinuationGroupAudio?: (
+    utteranceIds: readonly string[],
+  ) => ContinuationAudioResult;
 }
 
 export interface StagedDraft {
@@ -825,6 +1054,7 @@ export function useResponseSuggestions({
   utterances,
   partialTranscript,
   listeningStatus,
+  getContinuationGroupAudio,
 }: UseResponseSuggestionsParams) {
   const [mode, setModeState] = useState<SuggestionMode>("reconstruct");
   const [userTurns, setUserTurns] = useState<ConversationTurn[]>([]);
@@ -874,12 +1104,17 @@ export function useResponseSuggestions({
   const bufferTimerRef = useRef<number | null>(null);
   const assembledGroupsRef = useRef<ContinuationAssemblyGroup[]>([]);
   const recentUnitRef = useRef<RecentEvaluatedUnit | null>(null);
+  const phoneticCacheRef = useRef<Map<string, PhoneticEvidence | null>>(
+    new Map(),
+  );
   const prevListeningStatusRef = useRef<ListeningStatus | undefined>(
     listeningStatus,
   );
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const getContinuationGroupAudioRef = useRef(getContinuationGroupAudio);
+  getContinuationGroupAudioRef.current = getContinuationGroupAudio;
   const partialTranscriptRef = useRef(partialTranscript);
   partialTranscriptRef.current = partialTranscript;
   const utterancesRef = useRef(utterances);
@@ -1059,7 +1294,33 @@ export function useResponseSuggestions({
       setRequiresClarification(false);
       setClarificationPrompt(null);
 
+      const overallDeadlineMs = Date.now() + CLIENT_SUGGESTION_TOTAL_BUDGET_MS;
+
       try {
+        const phoneticEvidence =
+          requestMode === "reconstruct"
+            ? await resolvePhoneticEvidenceForTurn({
+                mode: requestMode,
+                targetTurn: nextTargetTurn,
+                getContinuationGroupAudio: getContinuationGroupAudioRef.current,
+                cache: phoneticCacheRef.current,
+                parentSignal: controller.signal,
+                overallDeadlineMs,
+              })
+            : undefined;
+
+        if (
+          !isSuggestionResponseCurrent({
+            aborted: controller.signal.aborted,
+            activeSeq: requestSeqRef.current,
+            responseSeq: mySeq,
+            activeTargetTurnKey: activeRequestTurnKeyRef.current,
+            responseTargetTurnKey: latestFinalUtterance.turnKey,
+          })
+        ) {
+          return;
+        }
+
         const response = await fetch("/api/suggestions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1073,6 +1334,9 @@ export function useResponseSuggestions({
             activePartialText: partialTranscriptRef.current.trim() || undefined,
             previousContextSummary: contextSummaryRef.current,
             forceSuggest,
+            ...(requestMode === "reconstruct" && phoneticEvidence
+              ? { phoneticEvidence }
+              : {}),
           }),
         });
 
@@ -2312,6 +2576,7 @@ export function useResponseSuggestions({
     abortControllerRef.current = null;
     processedSignaturesRef.current.clear();
     summarizedTurnSignaturesRef.current.clear();
+    phoneticCacheRef.current.clear();
     draftGuardRef.current.reset();
     contextSummaryRef.current = null;
     roleOverridesRef.current = {};
@@ -2358,6 +2623,21 @@ export function useResponseSuggestions({
     };
   }, [clearBufferTimer]);
 
+  const getTargetTurnAudio = useCallback(
+    (targetTurnOverride?: SuggestionTargetTurn | null): ContinuationAudioResult => {
+      const resolvedTarget =
+        targetTurnOverride !== undefined
+          ? targetTurnOverride
+          : targetTurnRef.current;
+      return retrieveTurnAudioForMode({
+        mode: modeRef.current,
+        targetTurn: resolvedTarget,
+        getContinuationGroupAudio: getContinuationGroupAudioRef.current,
+      });
+    },
+    [],
+  );
+
   const hasPartnerSpeech = allFinalTurns.some((turn) =>
     mode === "reconstruct"
       ? turn.role === "user" &&
@@ -2395,6 +2675,7 @@ export function useResponseSuggestions({
     rejectSuggestion,
     toggleUtteranceRole,
     generateNow,
+    getTargetTurnAudio,
     clearSelectedResponse,
     dismissConfirmedNotice,
     dismissError,
