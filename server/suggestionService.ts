@@ -289,6 +289,9 @@ export interface CandidateAcousticFit {
   fitsSoftBounds: boolean;
   severelyOverExpanded: boolean;
   preservesNegation: boolean;
+  reliableAnchorCount: number;
+  retainedReliableAnchorCount: number;
+  reliableAnchorRetention: number;
   acousticCompatibilityScore: number;
 }
 
@@ -393,12 +396,159 @@ const UNREQUESTED_POLITENESS_PHRASES = [
   "thank you",
 ];
 
+const RELIABLE_WORD_CONFIDENCE_THRESHOLD = 0.75;
+const NOTABLE_PAUSE_GAP_MS = 350;
+
+const LIGHT_GRAMMATICAL_WORDS = new Set([
+  "is",
+  "are",
+  "am",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "the",
+  "a",
+  "an",
+]);
+
+const CONTRACTION_EXPANSIONS: Record<string, string[]> = {
+  "i'm": ["i", "am"],
+  "you're": ["you", "are"],
+  "we're": ["we", "are"],
+  "they're": ["they", "are"],
+  "he's": ["he", "is"],
+  "she's": ["she", "is"],
+  "it's": ["it", "is"],
+  "that's": ["that", "is"],
+  "there's": ["there", "is"],
+  "what's": ["what", "is"],
+  "who's": ["who", "is"],
+  "i've": ["i", "have"],
+  "you've": ["you", "have"],
+  "we've": ["we", "have"],
+  "they've": ["they", "have"],
+  "i'll": ["i", "will"],
+  "you'll": ["you", "will"],
+  "we'll": ["we", "will"],
+  "they'll": ["they", "will"],
+  "i'd": ["i", "would"],
+  "you'd": ["you", "would"],
+  "don't": ["do", "not"],
+  "doesn't": ["does", "not"],
+  "didn't": ["did", "not"],
+  "can't": ["can", "not"],
+  cannot: ["can", "not"],
+  "won't": ["will", "not"],
+  "wouldn't": ["would", "not"],
+  "couldn't": ["could", "not"],
+  "shouldn't": ["should", "not"],
+  "isn't": ["is", "not"],
+  "aren't": ["are", "not"],
+  "wasn't": ["was", "not"],
+  "weren't": ["were", "not"],
+  "haven't": ["have", "not"],
+  "hasn't": ["has", "not"],
+  "hadn't": ["had", "not"],
+};
+
 function tokenizeLowerWords(text: string): string[] {
   return text
+    .replace(/’/g, "'")
     .toLowerCase()
     .replace(/[^a-z0-9'\s]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
+}
+
+function expandNormalizedTokens(tokens: string[]): string[] {
+  const expanded: string[] = [];
+  for (const raw of tokens) {
+    const cleaned = raw.replace(/^'+|'+$/g, "");
+    if (!cleaned) continue;
+    const mapped = CONTRACTION_EXPANSIONS[cleaned];
+    if (mapped) {
+      expanded.push(...mapped);
+    } else {
+      expanded.push(cleaned);
+    }
+  }
+  return expanded;
+}
+
+function extractReliableAnchorTokens(
+  utterance: Pick<ConversationTurn, "text" | "acousticMetadata">,
+): string[] {
+  const meta = utterance.acousticMetadata;
+  if (!meta) return [];
+
+  let reliableRawTokens: string[] = [];
+  if (Array.isArray(meta.words) && meta.words.length > 0) {
+    reliableRawTokens = meta.words
+      .filter(
+        (w) =>
+          typeof w.confidence === "number" &&
+          w.confidence >= RELIABLE_WORD_CONFIDENCE_THRESHOLD,
+      )
+      .flatMap((w) => tokenizeLowerWords(w.text));
+  } else if (
+    typeof meta.minWordConfidence === "number" &&
+    meta.minWordConfidence >= RELIABLE_WORD_CONFIDENCE_THRESHOLD
+  ) {
+    const lowSet = new Set(
+      (meta.lowConfidenceWords ?? []).flatMap((w) => tokenizeLowerWords(w)),
+    );
+    reliableRawTokens = tokenizeLowerWords(utterance.text).filter(
+      (tok) => !lowSet.has(tok),
+    );
+  } else {
+    return [];
+  }
+
+  return expandNormalizedTokens(reliableRawTokens).filter(
+    (tok) => !LIGHT_GRAMMATICAL_WORDS.has(tok),
+  );
+}
+
+function tokensMorphologicallyMatch(anchor: string, candidate: string): boolean {
+  if (anchor === candidate) return true;
+  if (anchor.length < 3 || candidate.length < 3) return false;
+  const suffixes = ["s", "es", "ed", "d", "ing"];
+  return (
+    suffixes.some((s) => candidate === anchor + s) ||
+    suffixes.some((s) => anchor === candidate + s)
+  );
+}
+
+function countRetainedReliableAnchors(
+  reliableAnchors: string[],
+  candidateText: string,
+): number {
+  if (reliableAnchors.length === 0) return 0;
+  const candidateTokens = expandNormalizedTokens(tokenizeLowerWords(candidateText));
+  const used = new Array<boolean>(candidateTokens.length).fill(false);
+  let retained = 0;
+
+  for (const anchor of reliableAnchors) {
+    const exactIdx = candidateTokens.findIndex(
+      (tok, idx) => !used[idx] && tok === anchor,
+    );
+    if (exactIdx !== -1) {
+      used[exactIdx] = true;
+      retained += 1;
+      continue;
+    }
+    const morphIdx = candidateTokens.findIndex(
+      (tok, idx) => !used[idx] && tokensMorphologicallyMatch(anchor, tok),
+    );
+    if (morphIdx !== -1) {
+      used[morphIdx] = true;
+      retained += 1;
+    }
+  }
+
+  return retained;
 }
 
 export function evaluateCandidateAcousticFit(
@@ -421,8 +571,28 @@ export function evaluateCandidateAcousticFit(
     (singleShortAsrSentence && candidateSentenceCount >= 3);
 
   const asrHasNegation = EXPLICIT_PREDICATE_NEGATION_RE.test(utterance.text);
-  const preservesNegation =
-    !asrHasNegation || EXPLICIT_PREDICATE_NEGATION_RE.test(candidateText);
+  const candidateHasNegation = EXPLICIT_PREDICATE_NEGATION_RE.test(candidateText);
+  const hasUncertainWordEvidence = Boolean(
+    utterance.acousticMetadata &&
+      ((typeof utterance.acousticMetadata.minWordConfidence === "number" &&
+        utterance.acousticMetadata.minWordConfidence <
+          RELIABLE_WORD_CONFIDENCE_THRESHOLD) ||
+        (utterance.acousticMetadata.lowConfidenceWords?.length ?? 0) > 0),
+  );
+  const preservesNegation = asrHasNegation
+    ? candidateHasNegation
+    : !candidateHasNegation || hasUncertainWordEvidence;
+
+  const reliableAnchors = extractReliableAnchorTokens(utterance);
+  const reliableAnchorCount = reliableAnchors.length;
+  const retainedReliableAnchorCount = countRetainedReliableAnchors(
+    reliableAnchors,
+    candidateText,
+  );
+  const reliableAnchorRetention =
+    reliableAnchorCount > 0
+      ? Number((retainedReliableAnchorCount / reliableAnchorCount).toFixed(2))
+      : 1;
 
   let score = 1.0;
   if (severelyOverExpanded) {
@@ -436,6 +606,14 @@ export function evaluateCandidateAcousticFit(
   }
   if (!preservesNegation) {
     score -= 0.7;
+  }
+
+  // Penalize dropping or substituting words with relatively reliable ASR evidence
+  // proportionally to the fraction of reliable anchor words lost.
+  if (reliableAnchorCount > 0 && retainedReliableAnchorCount < reliableAnchorCount) {
+    const missedRatio =
+      (reliableAnchorCount - retainedReliableAnchorCount) / reliableAnchorCount;
+    score -= missedRatio * 0.7;
   }
 
   // Prefer minimal repairs over unnecessary expansions or unrequested politeness padding
@@ -473,6 +651,9 @@ export function evaluateCandidateAcousticFit(
     fitsSoftBounds,
     severelyOverExpanded,
     preservesNegation,
+    reliableAnchorCount,
+    retainedReliableAnchorCount,
+    reliableAnchorRetention,
     acousticCompatibilityScore: Number(Math.max(0, Math.min(1, score)).toFixed(2)),
   };
 }
@@ -520,6 +701,33 @@ export function formatAcousticEvidenceForPrompt(
       .map((w) => `${w.text}(${w.confidence.toFixed(2)})`)
       .join(" ");
     lines.push(`Word confidences: ${wordSummary}`);
+
+    const reliableWords = meta.words
+      .filter((w) => w.confidence >= RELIABLE_WORD_CONFIDENCE_THRESHOLD)
+      .map((w) => w.text);
+    const uncertainWords = meta.words
+      .filter((w) => w.confidence < RELIABLE_WORD_CONFIDENCE_THRESHOLD)
+      .map((w) => `${w.text}(${w.confidence.toFixed(2)})`);
+    lines.push(
+      `ASR word reliability (uncalibrated cue): reliable=[${
+        reliableWords.length > 0 ? reliableWords.join(", ") : "none"
+      }] | uncertain=[${
+        uncertainWords.length > 0 ? uncertainWords.join(", ") : "none"
+      }]`,
+    );
+
+    const notablePauses: string[] = [];
+    for (let i = 1; i < meta.words.length; i += 1) {
+      const gapMs = meta.words[i].startMs - meta.words[i - 1].endMs;
+      if (gapMs >= NOTABLE_PAUSE_GAP_MS) {
+        notablePauses.push(
+          `${meta.words[i - 1].text}->${meta.words[i].text}:${gapMs}ms`,
+        );
+      }
+    }
+    if (notablePauses.length > 0) {
+      lines.push(`Intra-utterance pauses (>=${NOTABLE_PAUSE_GAP_MS}ms): ${notablePauses.join(", ")}`);
+    }
   }
 
   if (phoneticEvidence?.ipaSequence) {
@@ -624,8 +832,10 @@ function validateAndNormalizeReconstructions(
     const compatible = fit
       ? !fit.severelyOverExpanded && fit.preservesNegation
       : true;
+    // Equal weighting between Gemini's semantic relevance and deterministic ASR/acoustic
+    // evidence fidelity prevents fluent paraphrases from overriding reliable ASR evidence.
     const effectiveScore = fit
-      ? Number((relevanceScore * 0.7 + fit.acousticCompatibilityScore * 0.3).toFixed(3))
+      ? Number((relevanceScore * 0.5 + fit.acousticCompatibilityScore * 0.5).toFixed(3))
       : relevanceScore;
 
     parsed.push({
@@ -1560,28 +1770,28 @@ export function buildGeminiRequestConfig(
           ].join("\n"),
       "",
       "STEP 2 — Minimal, Acoustic-Constrained Reconstruction & Context Non-Override:",
-      "- Distinguish: (1) what the current utterance actually says, (2) what the user may intend based on context, and (3) what remains uncertain.",
-      "- Treat ASR output as noisy evidence of what was spoken: low-confidence words are stronger candidates for substitution/omission errors, while high-confidence fluent ASR can still occasionally misrecognize dysarthric speech.",
+      "- Distinguish: (1) words with relatively reliable ASR evidence, (2) words with uncertain ASR evidence, (3) corrections supported by the available transcript, timing, and context evidence, and (4) alternatives that are merely linguistically plausible.",
+      "- Treat ASR word confidence as an uncalibrated relative cue, NOT a calibrated probability of correctness: high-confidence words should generally be preserved unless compelling evidence indicates an error, while low-confidence words can be reconsidered against surrounding words, timing/pauses, and conversation context even when the raw ASR sentence reads fluently.",
       ...(hasPhoneticEvidence
         ? [
             "- Treat the supplementary IPA phonetic sequence as uncertain acoustic evidence, NOT ground truth (the phoneme recognizer is uncalibrated for dysarthric speech and may omit, merge, or emit non-English phones). Do NOT enforce rigid phoneme-count-to-word-count matching. Use the IPA cues together with word confidence and context only to distinguish acoustically plausible interpretations when ASR is uncertain or degraded.",
           ]
         : []),
-      "- Prefer minimal repairs and preserve the speaker's original wording whenever the utterance is already understandable.",
+      "- Prefer minimal repairs and localized corrections around uncertain words over rewriting or paraphrasing an entire utterance. Keep the speaker's original wording unchanged when the utterance is already understandable and ASR evidence is reliable.",
       "- Do NOT automatically add unrequested politeness fillers ('please', 'I would like', 'some', 'thank you') or stylistic expansions not supported by ASR or context. Do NOT penalize brief or telegraphic speech (e.g., 'Want water.', 'Pain left.') merely for grammatical incompleteness (prefer e.g. 'I want water.' or 'Want water.' over 'I would like some water, please.').",
-      "- Use conversational context ONLY to help disambiguate genuinely ambiguous or degraded speech. NEVER let prior context override an already complete, intelligible current utterance (e.g., if the speaker changes topics or asks a clear question such as 'Would you like tea or coffee?' after an earlier incomplete turn), and NEVER reject a complete, intelligible utterance simply because it differs from prior context.",
+      "- Use conversational context ONLY to resolve genuinely ambiguous or low-confidence words—never to manufacture missing content or override strong ASR evidence. NEVER let prior context override an already complete, intelligible current utterance (e.g., if the speaker changes topics or asks a clear question such as 'Would you like tea or coffee?' after an earlier incomplete turn), and NEVER reject a complete, intelligible utterance simply because it differs from prior context.",
       "- Respect the provided soft_word_range (derived from speech duration and ASR word count): allow natural telegraphic repair when helpful (e.g. 'Pain left.' -> 'I have pain on my left side.'), but NEVER produce runaway multi-sentence expansions or unrelated sentences.",
       "- NEVER add unsupported names, symptoms, medications, dosages, dates, numbers, locations, or intentions.",
-      "- NEVER reverse negation or polarity (e.g., preserve 'don't', 'not', 'no', 'never'). Preserve critical names, numbers, and locations.",
+      "- NEVER reverse negation or polarity (e.g., preserve 'don't', 'not', 'no', 'never', and do not insert negation when reliable ASR is positive). Preserve critical names, numbers, and locations.",
       "- Do NOT assume grammatical fluency means ASR correctness, and do NOT present a speculative contextual guess as certain.",
       "",
       "STEP 3 — Candidate Ranking, Uncertainty & Clarification:",
-      "- Rank up to 3 genuinely distinct candidates by combining minimal deviation from recognized words, acoustic/timing compatibility, ASR word-confidence alignment, and contextual fit (assign relevanceScore 0.0-1.0). Keep concise, faithful candidates ranked ahead of gratuitous expansions.",
+      "- Rank up to 3 genuinely distinct candidates by combining localized fidelity to reliable ASR words, reconsideration of uncertain words supported by transcript/timing/context, and acoustic compatibility (assign relevanceScore 0.0-1.0). Rank evidence-supported localized corrections ahead of alternatives that are merely fluent paraphrases.",
       "- Distinguish candidate types clearly:",
-      "  * Primary minimal repair (candidateKind: 'reconstruction', intentLabel: 'Suggested reconstruction'): Closest plausible intended message compatible with the ASR evidence and timing, preserving original phrasing when already understandable.",
-      "  * Context-supported alternative (candidateKind: 'alternative', intentLabel: 'Alternative interpretation'): Include up to 2 distinct alternatives ONLY when genuine ambiguity exists (for example, low word-confidence or a plausible ASR substitution).",
-      "- Return 1 candidate when intent is clear (uncertaintyLevel: 'clear', requiresClarification: false). NEVER pad to 3 candidates.",
-      "- If the current ASR utterance is complete and intelligible with no credible evidence of ASR corruption, preserve it as a selectable candidate rather than returning candidates = [] with requiresClarification = true (you may set uncertaintyLevel: 'uncertain' with a brief uncertaintyReason if context feels mismatched).",
+      "  * Primary minimal repair (candidateKind: 'reconstruction', intentLabel: 'Suggested reconstruction'): Closest plausible intended message preserving reliable ASR words and phrasing when already understandable.",
+      "  * Context-supported alternative (candidateKind: 'alternative', intentLabel: 'Alternative interpretation'): Include up to 2 distinct alternatives ONLY when genuine ambiguity exists (for example, low word-confidence or a plausible localized ASR substitution).",
+      "- Return 1 candidate when intent is clear and reliable ASR evidence requires no alternative (uncertaintyLevel: 'clear', requiresClarification: false). NEVER generate paraphrase alternatives merely to pad to 3 candidates.",
+      "- If the current ASR utterance is complete and intelligible with no credible evidence of ASR corruption, preserve it unchanged as a selectable candidate rather than returning candidates = [] with requiresClarification = true (you may set uncertaintyLevel: 'uncertain' with a brief uncertaintyReason if context feels mismatched).",
       "- Set requiresClarification: true, uncertaintyLevel: 'uncertain', and candidates = [] ONLY when the current utterance itself is too incomplete, degraded, or ambiguous to reconstruct reliably (e.g. cut-off fragments like 'I need the' or very low-confidence garbled words).",
       "- NEVER place a clarification question inside candidates as though it were the user's intended spoken message.",
     ].join("\n");
