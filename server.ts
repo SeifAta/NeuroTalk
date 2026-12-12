@@ -1296,10 +1296,37 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`NeuroTalk server listening on http://localhost:${PORT}`);
-    // Non-blocking background warmup of persistent phonetic worker
+    // Non-blocking background warmup of persistent phonetic child process
     void getSharedPhonemeService().warmup();
+  });
+
+  let shutdownStarted = false;
+  const shutdownGracefully = async (signal?: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    await getSharedPhonemeService().shutdown();
+    if (signal) {
+      server.close(() => {
+        process.exit(0);
+      });
+      const forceExitTimer = setTimeout(() => {
+        process.exit(0);
+      }, 2000);
+      forceExitTimer.unref?.();
+    }
+  };
+
+  server.on("close", () => {
+    void shutdownGracefully();
+  });
+
+  process.once("SIGINT", () => {
+    void shutdownGracefully("SIGINT");
+  });
+  process.once("SIGTERM", () => {
+    void shutdownGracefully("SIGTERM");
   });
 }
 

@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { createApiApp } from "../server.ts";
 import {
   createPhonemeService,
@@ -118,10 +122,10 @@ function makePhoneticEvidence(overrides?: Partial<PhoneticEvidence>): PhoneticEv
 }
 
 // ---------------------------------------------------------------------------
-// 1. Real worker_threads + ONNX model loading, output, silence & non-blocking
+// 1. Real child_process + ONNX model loading, output, silence & non-blocking
 // ---------------------------------------------------------------------------
 
-test("3C-2.1 Real persistent worker loads q8 model once, extracts IPA, handles silence, and does not block Express", async () => {
+test("3C-2.1 Real persistent child process loads q8 model once, extracts IPA, handles silence, does not block Express, and terminates on shutdown", async () => {
   const phonemeService = createPhonemeService();
   const app = createApiApp({ phonemeService });
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
@@ -206,11 +210,18 @@ test("3C-2.1 Real persistent worker loads q8 model once, extracts IPA, handles s
     assert.equal(silenceJson.truncated, true);
     assert.equal(silenceJson.phoneticEvidence, null);
 
-    // Model loaded strictly once across multiple inferences
+    // Model loaded strictly once across multiple inferences in an isolated OS child process
     const stats = phonemeService.getStats();
     assert.equal(stats.workerSpawns, 1);
     assert.equal(stats.workerReady, true);
     assert.equal(stats.busy, false);
+    assert.equal(typeof stats.workerPid, "number");
+    assert.notEqual(stats.workerPid, process.pid);
+
+    const spawnedPid = stats.workerPid!;
+    await phonemeService.shutdown();
+    assert.equal(phonemeService.getStats().workerPid, null);
+    assert.throws(() => process.kill(spawnedPid, 0), /ESRCH|EPERM/);
   } finally {
     await phonemeService.shutdown();
     server.closeAllConnections?.();
@@ -936,3 +947,211 @@ test("3C-2.10 Gemini reconstruction prompt treats IPA as uncertain supplementary
   });
   assert.doesNotMatch(replyReq.contents, /Supplementary phonetic evidence/);
 });
+
+// ---------------------------------------------------------------------------
+// 6. Real child_process crash isolation, Express continuity, cooldown, shutdown
+// ---------------------------------------------------------------------------
+
+test("3C-2.11 Real child process crash keeps Express & suggestions alive, enforces restart cooldown, recovers, and terminates on shutdown", async () => {
+  const tmpScript = path.join(
+    os.tmpdir(),
+    `neurotalk-crash-child-${process.pid}-${Date.now()}.mjs`,
+  );
+  const markerFile = path.join(
+    os.tmpdir(),
+    `neurotalk-crash-count-${process.pid}-${Date.now()}.txt`,
+  );
+
+  // Script crashes fatally on first spawn during `infer`, succeeds on second spawn
+  fs.writeFileSync(
+    tmpScript,
+    `
+import fs from "node:fs";
+const markerFile = ${JSON.stringify(markerFile)};
+let spawnNum = 1;
+if (fs.existsSync(markerFile)) {
+  spawnNum = Number(fs.readFileSync(markerFile, "utf8")) + 1;
+}
+fs.writeFileSync(markerFile, String(spawnNum));
+
+process.on("message", (msg) => {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "init") {
+    process.send({ type: "ready", loadMs: 5, vocabSize: 392 });
+    return;
+  }
+  if (msg.type === "infer") {
+    if (spawnNum === 1) {
+      // Simulate fatal OOM / std::bad_alloc crash terminating child process
+      process.exit(134);
+    }
+    process.send({
+      type: "result",
+      jobId: msg.jobId,
+      ipaSequence: "w ɔː t ɚ",
+      tokenCount: 4,
+      sampleDurationMs: 1000,
+      truncated: Boolean(msg.truncated),
+      inferenceMs: 4,
+    });
+  }
+});
+process.on("disconnect", () => process.exit(0));
+process.on("SIGTERM", () => process.exit(0));
+`,
+    "utf8",
+  );
+
+  let suggestionCalls = 0;
+  const originalGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key-for-crash-test";
+
+  const phonemeService = createPhonemeService({
+    restartCooldownMs: 250,
+    workerFactory: () =>
+      fork(tmpScript, [], {
+        execArgv: [],
+        serialization: "advanced",
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+      }) as unknown as PhonemeWorkerLike,
+  });
+
+  const app = createApiApp({
+    phonemeService,
+    suggestionGenerator: async (_apiKey, payload) => {
+      suggestionCalls += 1;
+      return {
+        mode: "reconstruct",
+        opportunity: { shouldSuggest: true, reason: "Text-only fallback works." },
+        context: {
+          currentTopic: "Needs",
+          summaryLine: "User expressed a need.",
+          discussionPoints: [],
+        },
+        suggestions: [
+          {
+            id: `${payload.latestFinalUtterance.turnKey}:cand:1`,
+            rank: 1,
+            text: "I want water.",
+            intentLabel: "Suggested reconstruction",
+            candidateKind: "reconstruction",
+            relevanceScore: 0.9,
+          },
+        ],
+        uncertaintyLevel: "clear",
+        requiresClarification: false,
+      };
+    },
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const validPcm = toBody(Buffer.alloc(PHONEME_SAMPLE_RATE * 2));
+
+    // Warm up child #1 and verify distinct child PID
+    const warmed = await phonemeService.warmup();
+    assert.equal(warmed, true);
+    const firstPid = phonemeService.getStats().workerPid;
+    assert.ok(typeof firstPid === "number" && firstPid !== process.pid);
+
+    // 1. Trigger fatal crash inside child #1 during POST /api/phonemes
+    const crashRes = await fetch(`${baseUrl}/api/phonemes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Turn-Key": "1:0",
+        "X-Audio-Sample-Rate": "16000",
+        "X-Audio-Truncated": "false",
+      },
+      body: validPcm,
+    });
+    assert.equal(crashRes.status, 503);
+    const crashJson = (await crashRes.json()) as { code: string };
+    assert.equal(crashJson.code, "PHONEME_WORKER_CRASHED");
+    assert.equal(phonemeService.getStats().crashCount, 1);
+
+    // 2. Main Express server remains alive for /api/health and /api/suggestions
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+
+    const turn = makeSampleTurn("Want water.");
+    const sugRes = await fetch(`${baseUrl}/api/suggestions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "reconstruct",
+        history: [turn],
+        latestFinalUtterance: turn,
+        forceSuggest: true,
+      }),
+    });
+    assert.equal(sugRes.status, 200);
+    assert.equal(suggestionCalls, 1);
+
+    // 3. Immediate request within restartCooldownMs (250 ms) is blocked without spawning child #2
+    const cooldownRes = await fetch(`${baseUrl}/api/phonemes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Turn-Key": "1:1",
+        "X-Audio-Sample-Rate": "16000",
+        "X-Audio-Truncated": "false",
+      },
+      body: validPcm,
+    });
+    assert.equal(cooldownRes.status, 503);
+    const cooldownJson = (await cooldownRes.json()) as { code: string };
+    assert.equal(cooldownJson.code, "PHONEME_UNAVAILABLE");
+    assert.equal(phonemeService.getStats().workerSpawns, 1);
+
+    // 4. After cooldown elapses, request respawns child #2 and succeeds
+    await new Promise((r) => setTimeout(r, 280));
+    const recoveredRes = await fetch(`${baseUrl}/api/phonemes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Turn-Key": "1:2",
+        "X-Audio-Sample-Rate": "16000",
+        "X-Audio-Truncated": "false",
+      },
+      body: validPcm,
+    });
+    assert.equal(recoveredRes.status, 200);
+    const recoveredJson = (await recoveredRes.json()) as {
+      available: boolean;
+      phoneticEvidence: PhoneticEvidence;
+    };
+    assert.equal(recoveredJson.available, true);
+    assert.equal(recoveredJson.phoneticEvidence.ipaSequence, "w ɔː t ɚ");
+    assert.equal(phonemeService.getStats().workerSpawns, 2);
+
+    const secondPid = phonemeService.getStats().workerPid;
+    assert.ok(typeof secondPid === "number" && secondPid !== firstPid);
+
+    // 5. Shutdown terminates child #2 cleanly
+    await phonemeService.shutdown();
+    assert.equal(phonemeService.getStats().workerPid, null);
+    assert.throws(() => process.kill(secondPid, 0), /ESRCH|EPERM/);
+  } finally {
+    if (originalGeminiKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = originalGeminiKey;
+    }
+    await phonemeService.shutdown();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      fs.unlinkSync(tmpScript);
+    } catch {}
+    try {
+      fs.unlinkSync(markerFile);
+    } catch {}
+  }
+});
+

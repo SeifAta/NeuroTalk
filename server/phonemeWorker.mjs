@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { parentPort, workerData } from "node:worker_threads";
 import {
   AutoFeatureExtractor,
   AutoModelForCTC,
@@ -10,8 +9,9 @@ import {
 
 const DEFAULT_MODEL_ID = "onnx-community/wav2vec2-lv-60-espeak-cv-ft-ONNX";
 const MODEL_ID =
-  typeof workerData?.modelId === "string" && workerData.modelId.trim()
-    ? workerData.modelId.trim()
+  typeof process.env.NEUROTALK_PHONEME_MODEL_ID === "string" &&
+  process.env.NEUROTALK_PHONEME_MODEL_ID.trim()
+    ? process.env.NEUROTALK_PHONEME_MODEL_ID.trim()
     : DEFAULT_MODEL_ID;
 const SAMPLE_RATE = 16000;
 const MAX_SAMPLES = 15 * SAMPLE_RATE;
@@ -19,6 +19,13 @@ const SPECIAL_TOKENS = new Set(["<s>", "</s>", "<pad>", "<unk>", "|"]);
 
 let loadPromise = null;
 let loadedState = null;
+let activeInference = false;
+
+function sendIpcMessage(payload) {
+  if (typeof process.send === "function" && process.connected !== false) {
+    process.send(payload);
+  }
+}
 
 function buildIdToToken(vocabObj) {
   const idToToken = [];
@@ -162,8 +169,8 @@ function decodeCtcLogits(logitsTensor, idToToken, padId) {
   };
 }
 
-if (parentPort) {
-  parentPort.on("message", async (msg) => {
+if (typeof process.send === "function") {
+  process.on("message", async (msg) => {
     if (!msg || typeof msg !== "object") {
       return;
     }
@@ -171,13 +178,13 @@ if (parentPort) {
     if (msg.type === "init") {
       try {
         const state = await ensureLoaded();
-        parentPort.postMessage({
+        sendIpcMessage({
           type: "ready",
           loadMs: state.loadMs,
           vocabSize: state.idToToken.length,
         });
       } catch (error) {
-        parentPort.postMessage({
+        sendIpcMessage({
           type: "init_error",
           error: error instanceof Error ? error.message : String(error),
         });
@@ -187,6 +194,16 @@ if (parentPort) {
 
     if (msg.type === "infer") {
       const jobId = msg.jobId;
+      if (activeInference) {
+        sendIpcMessage({
+          type: "error",
+          jobId,
+          error: "Phoneme child process is busy with another inference job.",
+        });
+        return;
+      }
+
+      activeInference = true;
       try {
         const state = await ensureLoaded();
         const t0 = performance.now();
@@ -203,7 +220,7 @@ if (parentPort) {
         );
         const inferenceMs = Math.round(performance.now() - t0);
 
-        parentPort.postMessage({
+        sendIpcMessage({
           type: "result",
           jobId,
           ipaSequence: decoded.ipaSequence,
@@ -213,12 +230,27 @@ if (parentPort) {
           inferenceMs,
         });
       } catch (error) {
-        parentPort.postMessage({
+        sendIpcMessage({
           type: "error",
           jobId,
           error: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        activeInference = false;
       }
     }
+  });
+
+  // Prevent orphan child processes if the parent server exits unexpectedly
+  process.on("disconnect", () => {
+    process.exit(0);
+  });
+
+  process.on("SIGTERM", () => {
+    process.exit(0);
+  });
+
+  process.on("SIGINT", () => {
+    process.exit(0);
   });
 }

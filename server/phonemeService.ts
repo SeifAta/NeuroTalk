@@ -1,4 +1,5 @@
-import { Worker } from "node:worker_threads";
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { PhoneticEvidence } from "../src/types/suggestions.ts";
 
 export const PHONEME_MODEL_ID =
@@ -13,7 +14,8 @@ export const MAX_PHONEME_SAMPLES =
 export const MAX_PHONEME_BYTES = MAX_PHONEME_SAMPLES * 2; // 480,000
 export const DEFAULT_PHONEME_TIMEOUT_MS = 6500;
 export const DEFAULT_WORKER_INIT_TIMEOUT_MS = 30000;
-export const DEFAULT_WORKER_RESTART_COOLDOWN_MS = 500;
+export const DEFAULT_WORKER_RESTART_COOLDOWN_MS = 1000;
+const CHILD_SHUTDOWN_GRACE_MS = 1000;
 
 export type PhonemeFailureCode =
   | "EMPTY_AUDIO"
@@ -145,14 +147,26 @@ export interface WorkerMessageFromChild {
 }
 
 export interface PhonemeWorkerLike {
-  postMessage(
+  pid?: number;
+  connected?: boolean;
+  send?(message: unknown): boolean;
+  postMessage?(
     value: unknown,
     transferList?: ReadonlyArray<ArrayBuffer>,
   ): void;
   on(event: "message", listener: (msg: WorkerMessageFromChild) => void): this;
   on(event: "error", listener: (err: Error) => void): this;
-  on(event: "exit", listener: (code: number) => void): this;
-  terminate(): Promise<number>;
+  on(
+    event: "exit",
+    listener: (code: number | null, signal?: NodeJS.Signals | null) => void,
+  ): this;
+  once?(
+    event: "exit",
+    listener: (code: number | null, signal?: NodeJS.Signals | null) => void,
+  ): this;
+  kill?(signal?: NodeJS.Signals | number): boolean;
+  disconnect?(): void;
+  terminate?(): Promise<number>;
 }
 
 export interface PhonemeServiceOptions {
@@ -173,6 +187,7 @@ export interface AnalyzePcmOptions {
 export interface PhonemeServiceStats {
   workerSpawns: number;
   workerReady: boolean;
+  workerPid: number | null;
   busy: boolean;
   completedJobs: number;
   discardedCancelledJobs: number;
@@ -191,10 +206,106 @@ export interface PhonemeService {
 }
 
 function defaultWorkerFactory(modelId: string): PhonemeWorkerLike {
-  const workerUrl = new URL("./phonemeWorker.mjs", import.meta.url);
-  return new Worker(workerUrl, {
-    workerData: { modelId },
-  }) as unknown as PhonemeWorkerLike;
+  const workerPath = fileURLToPath(
+    new URL("./phonemeWorker.mjs", import.meta.url),
+  );
+  const child: ChildProcess = fork(workerPath, [], {
+    execArgv: [],
+    serialization: "advanced",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    env: {
+      ...process.env,
+      NEUROTALK_PHONEME_MODEL_ID: modelId,
+    },
+  });
+
+  // Forward child process stderr diagnostics (e.g. OOM / bad_alloc) without affecting IPC
+  child.stderr?.on("data", (chunk: Buffer) => {
+    const text = chunk.toString("utf8").trim();
+    if (text) {
+      console.error("[phoneme-child stderr]", text.slice(0, 600));
+    }
+  });
+
+  // Drain stdout if anything writes to it so the pipe never stalls
+  child.stdout?.on("data", () => {});
+
+  return child as unknown as PhonemeWorkerLike;
+}
+
+function sendToChild(child: PhonemeWorkerLike, payload: unknown): void {
+  if (typeof child.send === "function") {
+    const accepted = child.send(payload);
+    if (!accepted && child.connected === false) {
+      throw new Error("Phonetic child process IPC channel is disconnected.");
+    }
+    return;
+  }
+  if (typeof child.postMessage === "function") {
+    child.postMessage(payload);
+    return;
+  }
+  throw new Error("Phonetic worker transport does not support IPC messaging.");
+}
+
+async function terminateChildProcess(child: PhonemeWorkerLike): Promise<void> {
+  if (typeof child.terminate === "function") {
+    try {
+      await child.terminate();
+    } catch {
+      // Ignore termination errors during cleanup
+    }
+    return;
+  }
+
+  if (typeof child.kill !== "function") {
+    return;
+  }
+
+  const exitPromise = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
+      resolve();
+    };
+
+    const graceTimer = setTimeout(() => {
+      try {
+        child.kill?.("SIGKILL");
+      } catch {
+        // Ignore if already exited
+      }
+      finish();
+    }, CHILD_SHUTDOWN_GRACE_MS);
+    graceTimer.unref?.();
+
+    if (typeof child.once === "function") {
+      child.once("exit", finish);
+    } else {
+      child.on("exit", finish);
+    }
+  });
+
+  try {
+    if (child.connected && typeof child.disconnect === "function") {
+      child.disconnect();
+    }
+  } catch {
+    // Ignore disconnect errors
+  }
+
+  try {
+    const signaled = child.kill("SIGTERM");
+    if (!signaled) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  await exitPromise;
 }
 
 function waitForPromiseWithAbortAndTimeout<T>(
@@ -369,17 +480,10 @@ export function createPhonemeService(
           typeof msg.error === "string" && msg.error.trim()
             ? msg.error.trim()
             : "Failed to initialize phonetic model.";
-        workerReady = false;
         lastFailureAt = Date.now();
-        if (rejectInit) {
-          const reject = rejectInit;
-          resolveInit = null;
-          rejectInit = null;
-          initPromise = null;
-          reject(new Error(message));
-        } else {
-          initPromise = null;
-        }
+        // Terminate partially initialized child so native/V8 allocations are released
+        teardownWorkerState(message, false);
+        void terminateChildProcess(child);
         return;
       }
 
@@ -394,7 +498,7 @@ export function createPhonemeService(
 
         if (job.callerSettled) {
           // Caller timed out or cancelled while synchronous ORT inference was running.
-          // Preserve the warm worker and silently discard the stale result.
+          // Preserve the warm child process and silently discard the stale result.
           return;
         }
 
@@ -457,19 +561,23 @@ export function createPhonemeService(
     child.on("error", (err) => {
       if (worker !== child) return;
       teardownWorkerState(
-        err?.message || "Phonetic worker encountered an unexpected error.",
+        err?.message || "Phonetic child process encountered an unexpected error.",
         true,
       );
+      void terminateChildProcess(child);
     });
 
-    child.on("exit", (code) => {
+    child.on("exit", (code, exitSignal) => {
       if (worker !== child) return;
       if (shuttingDown) {
-        teardownWorkerState("Phonetic worker shut down.", false);
+        teardownWorkerState("Phonetic child process shut down.", false);
         return;
       }
+      const exitDetail = exitSignal
+        ? `signal ${exitSignal}`
+        : `code ${code}`;
       teardownWorkerState(
-        `Phonetic worker exited unexpectedly (code ${code}).`,
+        `Phonetic child process exited unexpectedly (${exitDetail}).`,
         true,
       );
     });
@@ -489,13 +597,12 @@ export function createPhonemeService(
     }
 
     if (
-      !worker &&
       lastFailureAt > 0 &&
       restartCooldownMs > 0 &&
       Date.now() - lastFailureAt < restartCooldownMs
     ) {
       return Promise.reject(
-        new Error("Phonetic worker is cooling down after a recent failure."),
+        new Error("Phonetic child process is cooling down after a recent failure."),
       );
     }
 
@@ -507,12 +614,13 @@ export function createPhonemeService(
     initPromise.catch(() => {});
 
     try {
-      child.postMessage({ type: "init" });
+      sendToChild(child, { type: "init" });
     } catch (err) {
       teardownWorkerState(
-        err instanceof Error ? err.message : "Failed to message worker.",
+        err instanceof Error ? err.message : "Failed to message child process.",
         true,
       );
+      void terminateChildProcess(child);
     }
 
     return initPromise;
@@ -654,7 +762,6 @@ export function createPhonemeService(
     }
 
     const jobId = nextJobId++;
-    const transferCopy = validation.pcmBytes.slice().buffer;
 
     return await new Promise<PhonemeAnalysisResult>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -676,8 +783,8 @@ export function createPhonemeService(
         activeJob.callerSettled = true;
         stats.discardedCancelledJobs += 1;
         cleanup();
-        // Keep activeJob assigned until worker replies so worker isn't double-booked
-        // or terminated/reloaded for an ordinary cancellation.
+        // Keep activeJob assigned until child replies so child isn't double-booked
+        // or killed/reloaded for an ordinary cancellation.
         resolve({
           ok: false,
           status: 499,
@@ -713,23 +820,25 @@ export function createPhonemeService(
       };
 
       try {
-        worker!.postMessage(
-          {
-            type: "infer",
-            jobId,
-            pcmBuffer: transferCopy,
-            sampleRate,
-            truncated,
-          },
-          [transferCopy],
-        );
+        // Sent via V8 structured clone IPC (serialization: "advanced") without JSON expansion
+        sendToChild(worker!, {
+          type: "infer",
+          jobId,
+          pcmBuffer: validation.pcmBytes,
+          sampleRate,
+          truncated,
+        });
       } catch (err) {
+        const failedChild = worker;
         teardownWorkerState(
           err instanceof Error
             ? err.message
-            : "Failed to dispatch phonetic inference to worker.",
+            : "Failed to dispatch phonetic inference to child process.",
           true,
         );
+        if (failedChild) {
+          void terminateChildProcess(failedChild);
+        }
       }
     });
   }
@@ -739,11 +848,7 @@ export function createPhonemeService(
     const child = worker;
     teardownWorkerState("Phonetic service shut down.", false);
     if (child) {
-      try {
-        await child.terminate();
-      } catch {
-        // Ignore termination errors during shutdown
-      }
+      await terminateChildProcess(child);
     }
   }
 
@@ -754,6 +859,7 @@ export function createPhonemeService(
     getStats: () => ({
       workerSpawns: stats.workerSpawns,
       workerReady,
+      workerPid: typeof worker?.pid === "number" ? worker.pid : null,
       busy: activeJob !== null,
       completedJobs: stats.completedJobs,
       discardedCancelledJobs: stats.discardedCancelledJobs,
