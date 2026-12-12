@@ -68,6 +68,20 @@ function classifyAssemblyAIError(message: string): {
     };
   }
 
+  if (
+    normalized.includes("429") ||
+    normalized.includes("rate limit") ||
+    normalized.includes("quota") ||
+    normalized.includes("too many requests")
+  ) {
+    return {
+      status: 429,
+      code: "ASSEMBLYAI_RATE_LIMITED",
+      userMessage:
+        "AssemblyAI transcription quota or rate limit was exceeded. Please wait a moment and try again.",
+    };
+  }
+
   return {
     status: 502,
     code: "TOKEN_GENERATION_FAILED",

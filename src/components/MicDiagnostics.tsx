@@ -135,7 +135,7 @@ export function MicDiagnostics() {
           "navigator.mediaDevices.getUserMedia is not available.",
         ),
       };
-      console.error("[NeuroTalk MicDiagnostics] Error:", missingResult);
+      console.warn("[NeuroTalk MicDiagnostics] Error:", missingResult);
       setResult(missingResult);
       setIsTesting(false);
       return;
@@ -173,11 +173,10 @@ export function MicDiagnostics() {
         errorMessage,
         diagnosis: diagnoseFailure(updated, errorName, errorMessage),
       };
-      console.error("[NeuroTalk MicDiagnostics] DOMException captured:", {
+      console.warn("[NeuroTalk MicDiagnostics] DOMException captured:", {
         name: errorName,
         message: errorMessage,
         environment: updated,
-        rawError: err,
       });
       setResult(failureResult);
     } finally {

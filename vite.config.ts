@@ -7,6 +7,9 @@ import {SERVER_BOOT_ID} from './server/versionInfo';
 
 export default defineConfig(() => {
   return {
+    worker: {
+      format: "es",
+    },
     define: {
       "process.versions": "({})",
       __NEUROTALK_BUNDLE_ID__: JSON.stringify(SERVER_BOOT_ID),

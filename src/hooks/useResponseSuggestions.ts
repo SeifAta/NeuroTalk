@@ -339,20 +339,44 @@ export async function fetchSuggestionsFromServer({
     forceSuggest,
   });
 
-  const response = await fetchFn("/api/suggestions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    cache: "no-store",
-    redirect: "manual",
-    signal,
-    body: JSON.stringify(payload),
-  });
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, 20000);
+  const onParentAbort = () => timeoutController.abort();
+  if (signal?.aborted) {
+    clearTimeout(timeoutId);
+    timeoutController.abort();
+  } else {
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
 
-  const contentType = response.headers.get("content-type");
-  const rawText =
-    response.type === "opaqueredirect" ? "" : await response.text();
+  try {
+    const response = await fetchFn("/api/suggestions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      redirect: "manual",
+      signal: timeoutController.signal,
+      body: JSON.stringify(payload),
+    });
 
-  return { response, contentType, rawText };
+    const contentType = response.headers.get("content-type");
+    const rawText =
+      response.type === "opaqueredirect" ? "" : await response.text();
+
+    return { response, contentType, rawText };
+  } catch (err) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error("The suggestion request timed out waiting for the server.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onParentAbort);
+  }
 }
 
 interface UseResponseSuggestionsParams {
@@ -1131,7 +1155,7 @@ export function useResponseSuggestions({
   listeningStatus,
   getContinuationGroupAudio,
 }: UseResponseSuggestionsParams) {
-  const [mode, setModeState] = useState<SuggestionMode>("reconstruct");
+  const [mode, setModeState] = useState<SuggestionMode>("reply");
   const [userTurns, setUserTurns] = useState<ConversationTurn[]>([]);
   const [roleOverrides, setRoleOverrides] = useState<SpeakerRoleOverrides>({});
   const [utteranceModes, setUtteranceModes] = useState<UtteranceCaptureModes>({});
@@ -1174,6 +1198,7 @@ export function useResponseSuggestions({
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
   const activeRequestTurnKeyRef = useRef<string | null>(null);
+  const activeRequestSignatureRef = useRef<string | null>(null);
 
   const pendingBufferRef = useRef<ContinuationBuffer | null>(null);
   const bufferTimerRef = useRef<number | null>(null);
@@ -1316,12 +1341,23 @@ export function useResponseSuggestions({
     ) => {
       const requestMode: SuggestionMode =
         requestModeOverride ?? modeRef.current;
+      const requestSignature = `${requestMode}::${latestFinalUtterance.turnKey}::${latestFinalUtterance.text.trim()}`;
+
+      if (
+        !forceSuggest &&
+        statusRef.current === "evaluating" &&
+        activeRequestTurnKeyRef.current === latestFinalUtterance.turnKey &&
+        activeRequestSignatureRef.current === requestSignature
+      ) {
+        return;
+      }
 
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
       const mySeq = ++requestSeqRef.current;
       activeRequestTurnKeyRef.current = latestFinalUtterance.turnKey;
+      activeRequestSignatureRef.current = requestSignature;
 
       const nextTargetTurn =
         targetTurnOverride ??
@@ -1410,6 +1446,8 @@ export function useResponseSuggestions({
             contentType,
           });
           activeRequestTurnKeyRef.current = null;
+        activeRequestSignatureRef.current = null;
+          activeRequestSignatureRef.current = null;
           errorRef.current = parsedResult.error;
           suggestionsRef.current = [];
           suggestionsTurnRef.current = null;
@@ -1424,6 +1462,7 @@ export function useResponseSuggestions({
         }
 
         activeRequestTurnKeyRef.current = null;
+        activeRequestSignatureRef.current = null;
         for (const sentTurn of history) {
           summarizedTurnSignaturesRef.current.set(sentTurn.turnKey, sentTurn.text);
         }
@@ -1433,7 +1472,7 @@ export function useResponseSuggestions({
         );
 
         const skipSpeculativeClarificationContext =
-          mode === "reconstruct" &&
+          requestMode === "reconstruct" &&
           parsedResult.kind === "ready" &&
           Boolean(parsedResult.requiresClarification) &&
           parsedResult.suggestions.length === 0;
@@ -1868,12 +1907,31 @@ export function useResponseSuggestions({
     if (
       pendingBufferRef.current?.turns.some((t) => t.turnKey === latest.id)
     ) {
-      pendingBufferRef.current = {
+      const updatedTurns = pendingBufferRef.current.turns.map((t) =>
+        t.turnKey === latest.id ? latestFinalTurn : t,
+      );
+      const updatedBuffer: ContinuationBuffer = {
         ...pendingBufferRef.current,
-        turns: pendingBufferRef.current.turns.map((t) =>
-          t.turnKey === latest.id ? latestFinalTurn : t,
-        ),
+        turns: updatedTurns,
       };
+      const assembledBuffered = assembleContinuationTexts(
+        updatedTurns.map((t) => t.text),
+      );
+      if (isUtteranceIncompleteForEvaluation(assembledBuffered)) {
+        const waitRemaining = computeContinuationWaitMs(
+          updatedBuffer,
+          Date.now(),
+          { hasActivePartial: partialTranscriptRef.current.trim().length > 0 },
+        );
+        if (waitRemaining > 0) {
+          pendingBufferRef.current = updatedBuffer;
+          return;
+        }
+      }
+      clearBufferTimer();
+      pendingBufferRef.current = null;
+      evaluateAssembledTurns(updatedTurns);
+      return;
     }
     if (recentUnitRef.current?.turns.some((t) => t.turnKey === latest.id)) {
       recentUnitRef.current = {
@@ -2003,7 +2061,7 @@ export function useResponseSuggestions({
     [],
   );
 
-  const confirmSelectedResponse = useCallback(() => {
+  const confirmSelectedResponse = useCallback((): ConversationTurn | null => {
     const stagedBeforeConsume = draftGuardRef.current.getCurrent();
     const targetTurnMeta =
       stagedBeforeConsume?.targetTurn ??
@@ -2027,7 +2085,7 @@ export function useResponseSuggestions({
       fallbackAnchorKey,
       formatClockTime(new Date()),
     );
-    if (!confirmedTurn) return;
+    if (!confirmedTurn) return null;
 
     const currentView: SuggestionViewSnapshot = {
       status: statusRef.current,
@@ -2145,6 +2203,8 @@ export function useResponseSuggestions({
       contextSummaryRef.current = synced;
       setContextSummary(synced);
     }
+
+    return confirmedTurn;
   }, []);
 
   const rejectSuggestion = useCallback((candidateId: string) => {
@@ -2589,15 +2649,87 @@ export function useResponseSuggestions({
   }, []);
 
   const dismissError = useCallback(() => {
+    errorRef.current = null;
     setError(null);
-    if (status === "error") {
-      setStatus(
+    if (statusRef.current === "error") {
+      const nextStatus: SuggestionStatus =
         suggestionsRef.current.length > 0 || requiresClarificationRef.current
           ? "ready"
-          : "idle",
-      );
+          : "idle";
+      statusRef.current = nextStatus;
+      setStatus(nextStatus);
     }
-  }, [status]);
+  }, []);
+
+  const cancelUnconfirmedReconstruction = useCallback(
+    (discardUtteranceIds?: readonly string[]) => {
+      clearBufferTimer();
+      pendingBufferRef.current = null;
+      recentUnitRef.current = null;
+      requestSeqRef.current += 1;
+      activeRequestTurnKeyRef.current = null;
+      activeRequestSignatureRef.current = null;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      draftGuardRef.current.clear();
+
+      if (discardUtteranceIds && discardUtteranceIds.length > 0) {
+        const validDiscardKeys = discardUtteranceIds.filter(
+          (key) => key && !key.startsWith("user:"),
+        );
+        if (validDiscardKeys.length > 0) {
+          const discardSet = new Set(validDiscardKeys);
+          const nextReplacedKeys = new Set(replacedUtteranceKeysRef.current);
+          for (const key of validDiscardKeys) {
+            nextReplacedKeys.add(key);
+            summarizedTurnSignaturesRef.current.delete(key);
+          }
+          replacedUtteranceKeysRef.current = nextReplacedKeys;
+
+          const discardGroupKey = `cancelled:${Date.now()}:${validDiscardKeys[0]}`;
+          const nextReplacements: ReconstructedTurnReplacements = {
+            ...reconstructedTurnReplacementsRef.current,
+            [discardGroupKey]: validDiscardKeys,
+          };
+          reconstructedTurnReplacementsRef.current = nextReplacements;
+          setReconstructedTurnReplacements(nextReplacements);
+
+          assembledGroupsRef.current = assembledGroupsRef.current.filter(
+            (g) =>
+              !discardSet.has(g.targetTurnKey) &&
+              !g.contributingTurnKeys.some((k) => discardSet.has(k)),
+          );
+        }
+      }
+
+      statusRef.current = "idle";
+      targetTurnRef.current = null;
+      suggestionsTurnRef.current = null;
+      suggestionsRef.current = [];
+      opportunityReasonRef.current = null;
+      errorRef.current = null;
+      selectedResponseRef.current = null;
+      selectedDraftTargetTurnRef.current = null;
+      uncertaintyLevelRef.current = null;
+      uncertaintyReasonRef.current = null;
+      requiresClarificationRef.current = false;
+      clarificationPromptRef.current = null;
+
+      setTargetTurn(null);
+      setSuggestionsTurn(null);
+      setSuggestions([]);
+      setOpportunityReason(null);
+      setSelectedResponse(null);
+      setSelectedDraftTargetTurn(null);
+      setError(null);
+      setUncertaintyLevel(null);
+      setUncertaintyReason(null);
+      setRequiresClarification(false);
+      setClarificationPrompt(null);
+      setStatus("idle");
+    },
+    [clearBufferTimer],
+  );
 
   const resetSuggestions = useCallback(() => {
     clearBufferTimer();
@@ -2606,6 +2738,7 @@ export function useResponseSuggestions({
     recentUnitRef.current = null;
     requestSeqRef.current += 1;
     activeRequestTurnKeyRef.current = null;
+    activeRequestSignatureRef.current = null;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     processedSignaturesRef.current.clear();
@@ -2685,6 +2818,7 @@ export function useResponseSuggestions({
     utteranceModes,
     replacedUtteranceKeys,
     liveContext,
+    confirmedMessages: userTurns,
     confirmedRepliesCount: userTurns.length,
     roleOverrides,
     hasPartnerSpeech,
@@ -2708,6 +2842,8 @@ export function useResponseSuggestions({
     rejectSuggestion,
     toggleUtteranceRole,
     generateNow,
+    flushPendingBuffer,
+    cancelUnconfirmedReconstruction,
     getTargetTurnAudio,
     clearSelectedResponse,
     dismissConfirmedNotice,

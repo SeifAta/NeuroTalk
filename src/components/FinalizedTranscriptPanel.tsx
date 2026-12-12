@@ -18,7 +18,7 @@ interface FinalizedTranscriptPanelProps {
 
 export function FinalizedTranscriptPanel({
   utterances,
-  activeMode = "reconstruct",
+  activeMode = "reply",
   utteranceModes = {},
   replacedUtteranceKeys,
   roleOverrides = {},

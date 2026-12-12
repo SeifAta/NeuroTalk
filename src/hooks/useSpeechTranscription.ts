@@ -663,22 +663,54 @@ function formatClockTime(date: Date): string {
   });
 }
 
+function isFrameMicPolicyBlocked(): boolean {
+  if (typeof document === "undefined") return false;
+  const doc = document as Document & {
+    permissionsPolicy?: { allowsFeature?: (feature: string) => boolean };
+    featurePolicy?: { allowsFeature?: (feature: string) => boolean };
+  };
+  const policy = doc.permissionsPolicy ?? doc.featurePolicy;
+  if (!policy || typeof policy.allowsFeature !== "function") {
+    return false;
+  }
+  try {
+    return !policy.allowsFeature("microphone");
+  } catch {
+    return false;
+  }
+}
+
 function mapMicrophoneError(err: unknown): TranscriptionError {
   const domErr = err as { name?: string; message?: string } | undefined;
   const name = domErr?.name ?? "UnknownError";
   const message = domErr?.message ?? String(err);
 
-  console.error("getUserMedia failed:", { name, message, err });
+  console.warn("getUserMedia unavailable:", { name, message });
 
   if (
     name === "NotAllowedError" ||
     name === "PermissionDeniedError" ||
     name === "SecurityError"
   ) {
+    const inIframe =
+      typeof window !== "undefined" && window.self !== window.top;
+    const policyBlocked = isFrameMicPolicyBlocked();
+
+    if (policyBlocked) {
+      return {
+        category: "permission",
+        title: `Microphone Blocked by Frame Policy (${name})`,
+        message:
+          "The embedding frame's Permissions Policy blocked microphone access. Open the app directly in a standalone browser tab to allow microphone capture.",
+      };
+    }
+
     return {
       category: "permission",
       title: `Microphone Permission Denied (${name})`,
-      message: `Browser or iframe policy blocked microphone access: "${message}". Check browser address bar permissions or iframe sandbox policies.`,
+      message: inIframe
+        ? `Browser or preview frame denied microphone access ("${message}"). Allow microphone access in your browser's site permissions or open the app in a standalone tab and try again.`
+        : `Browser denied microphone access ("${message}"). Click the site settings / lock icon in your browser address bar to allow microphone access, then try again.`,
     };
   }
 
@@ -753,6 +785,14 @@ export function useSpeechTranscription(
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const transcriberRef = useRef<StreamingTranscriber | null>(null);
   const intentionalCloseRef = useRef(false);
+  const audioInputPausedRef = useRef(false);
+  const partialTranscriptRef = useRef("");
+  const utterancesRef = useRef<FinalizedUtterance[]>([]);
+  const flushWaiterRef = useRef<(() => void) | null>(null);
+  const turnEventSeqRef = useRef(0);
+  const endOfTurnWaitersRef = useRef<
+    Array<{ minSeq: number; resolve: (receivedFinalTurn: boolean) => void }>
+  >([]);
   const audioRetainerRef = useRef<UtteranceAudioRetainer>(
     createUtteranceAudioRetainer(),
   );
@@ -761,6 +801,22 @@ export function useSpeechTranscription(
   );
   shouldRetainUtteranceAudioRef.current =
     options?.shouldRetainUtteranceAudio ?? (() => true);
+
+  const settlePendingTurnWaiters = useCallback((receivedFinalTurn: boolean) => {
+    const flushWaiter = flushWaiterRef.current;
+    flushWaiterRef.current = null;
+    flushWaiter?.();
+
+    const waiters = endOfTurnWaitersRef.current.splice(0);
+    for (const waiter of waiters) {
+      waiter.resolve(receivedFinalTurn);
+    }
+  }, []);
+
+  const updatePartialTranscript = useCallback((text: string) => {
+    partialTranscriptRef.current = text;
+    setPartialTranscript(text);
+  }, []);
 
   const updateStatus = useCallback((next: ListeningStatus) => {
     statusRef.current = next;
@@ -822,6 +878,7 @@ export function useSpeechTranscription(
     }
 
     intentionalCloseRef.current = true;
+    audioInputPausedRef.current = false;
     sessionIdRef.current += 1;
     updateStatus("stopping");
 
@@ -840,10 +897,11 @@ export function useSpeechTranscription(
       }
     }
 
+    settlePendingTurnWaiters(false);
     audioRetainerRef.current.resetActiveCapture();
-    setPartialTranscript("");
+    updatePartialTranscript("");
     updateStatus("idle");
-  }, [releaseAudioCapture, updateStatus]);
+  }, [releaseAudioCapture, settlePendingTurnWaiters, updatePartialTranscript, updateStatus]);
 
   const startListening = useCallback(async () => {
     if (statusRef.current !== "idle" && statusRef.current !== "error") {
@@ -868,9 +926,10 @@ export function useSpeechTranscription(
 
     const mySessionId = ++sessionIdRef.current;
     intentionalCloseRef.current = false;
+    audioInputPausedRef.current = false;
     audioRetainerRef.current.resetActiveCapture();
     setError(null);
-    setPartialTranscript("");
+    updatePartialTranscript("");
     updateStatus("requesting_permission");
 
     let mediaStream: MediaStream;
@@ -901,11 +960,16 @@ export function useSpeechTranscription(
     updateStatus("connecting");
 
     let token: string;
+    const tokenAbortController = new AbortController();
+    const tokenTimeoutId = window.setTimeout(() => {
+      tokenAbortController.abort();
+    }, 10000);
     try {
       const response = await fetch("/api/streaming-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         cache: "no-store",
+        signal: tokenAbortController.signal,
       });
 
       const payload = (await response.json().catch(() => ({}))) as TokenApiResponse;
@@ -932,18 +996,22 @@ export function useSpeechTranscription(
       await releaseAudioCapture();
       if (sessionIdRef.current !== mySessionId) return;
 
+      const isTimeout = (err as { name?: string })?.name === "AbortError";
       const tokenErr = err as { isAuthFailure?: boolean; message?: string };
       setError({
         category: tokenErr.isAuthFailure ? "auth" : "connection",
         title: tokenErr.isAuthFailure
           ? "API authentication failed"
           : "Unable to reach transcription server",
-        message:
-          tokenErr.message ||
-          "Check your network connection and server configuration, then try again.",
+        message: isTimeout
+          ? "Timed out requesting a transcription token. Check your connection and try again."
+          : tokenErr.message ||
+            "Check your network connection and server configuration, then try again.",
       });
       updateStatus("error");
       return;
+    } finally {
+      window.clearTimeout(tokenTimeoutId);
     }
 
     if (sessionIdRef.current !== mySessionId) {
@@ -965,13 +1033,17 @@ export function useSpeechTranscription(
         if (shouldRetainUtteranceAudioRef.current()) {
           audioRetainerRef.current.recordTurnActivity(turn);
         }
-        setPartialTranscript(text);
+        updatePartialTranscript(text);
         return;
       }
 
-      setPartialTranscript("");
+      updatePartialTranscript("");
       if (!text) {
         audioRetainerRef.current.discardTurnTracking(turn.turn_order);
+        const waiters = endOfTurnWaitersRef.current.splice(0);
+        for (const waiter of waiters) {
+          waiter.resolve(false);
+        }
         return;
       }
 
@@ -984,6 +1056,7 @@ export function useSpeechTranscription(
       const acousticMetadata = extractTurnAcousticMetadata(turn);
       setUtterances((prev) => {
         const existingIdx = prev.findIndex((item) => item.id === utteranceId);
+        let next: FinalizedUtterance[];
         if (existingIdx !== -1) {
           const updated = [...prev];
           const prevMeta = updated[existingIdx].acousticMetadata;
@@ -996,25 +1069,40 @@ export function useSpeechTranscription(
             text,
             ...(nextMeta ? { acousticMetadata: nextMeta } : {}),
           };
-          return updated;
+          next = updated;
+        } else {
+          next = [
+            ...prev,
+            {
+              id: utteranceId,
+              turnOrder: turn.turn_order,
+              text,
+              timestamp: formatClockTime(new Date()),
+              ...(acousticMetadata ? { acousticMetadata } : {}),
+            },
+          ];
         }
-        return [
-          ...prev,
-          {
-            id: utteranceId,
-            turnOrder: turn.turn_order,
-            text,
-            timestamp: formatClockTime(new Date()),
-            ...(acousticMetadata ? { acousticMetadata } : {}),
-          },
-        ];
+        utterancesRef.current = next;
+        return next;
       });
+      turnEventSeqRef.current += 1;
+      const seq = turnEventSeqRef.current;
+      const remaining: typeof endOfTurnWaitersRef.current = [];
+      for (const waiter of endOfTurnWaitersRef.current) {
+        if (seq > waiter.minSeq) {
+          waiter.resolve(true);
+        } else {
+          remaining.push(waiter);
+        }
+      }
+      endOfTurnWaitersRef.current = remaining;
     });
 
     transcriber.on("error", async (streamErr: Error) => {
       if (transcriberRef.current !== transcriber) return;
       const code = (streamErr as Error & { code?: number }).code;
       intentionalCloseRef.current = true;
+      audioInputPausedRef.current = false;
       await releaseAudioCapture();
       audioRetainerRef.current.resetActiveCapture();
       try {
@@ -1025,7 +1113,8 @@ export function useSpeechTranscription(
       if (transcriberRef.current === transcriber) {
         transcriberRef.current = null;
       }
-      setPartialTranscript("");
+      updatePartialTranscript("");
+      settlePendingTurnWaiters(false);
       setError(mapStreamingError(streamErr.message, code));
       updateStatus("error");
     });
@@ -1035,12 +1124,15 @@ export function useSpeechTranscription(
       transcriberRef.current = null;
 
       if (intentionalCloseRef.current) {
+        settlePendingTurnWaiters(false);
         return;
       }
 
+      audioInputPausedRef.current = false;
       await releaseAudioCapture();
       audioRetainerRef.current.resetActiveCapture();
-      setPartialTranscript("");
+      updatePartialTranscript("");
+      settlePendingTurnWaiters(false);
 
       if (code !== 1000) {
         setError(
@@ -1143,6 +1235,31 @@ export function useSpeechTranscription(
         ) {
           return;
         }
+        if (event.data.flushed) {
+          if (event.data.pcm) {
+            try {
+              audioRetainerRef.current.appendChunk(
+                event.data.pcm,
+                shouldRetainUtteranceAudioRef.current(),
+              );
+            } catch {
+              // Never allow audio retention errors to disrupt streaming transcription
+            }
+            try {
+              transcriber.sendAudio(event.data.pcm);
+            } catch {
+              // Socket close/error listeners handle stream termination
+            }
+          }
+          setMicLevel(0);
+          const resolveFlush = flushWaiterRef.current;
+          flushWaiterRef.current = null;
+          resolveFlush?.();
+          return;
+        }
+        if (audioInputPausedRef.current || !event.data.pcm) {
+          return;
+        }
         setMicLevel(event.data.level);
         try {
           audioRetainerRef.current.appendChunk(
@@ -1206,9 +1323,10 @@ export function useSpeechTranscription(
 
   const clearTranscript = useCallback(() => {
     audioRetainerRef.current.clear();
-    setPartialTranscript("");
+    updatePartialTranscript("");
+    utterancesRef.current = [];
     setUtterances([]);
-  }, []);
+  }, [updatePartialTranscript]);
 
   const dismissError = useCallback(() => {
     setError(null);
@@ -1216,6 +1334,107 @@ export function useSpeechTranscription(
       updateStatus("idle");
     }
   }, [updateStatus]);
+
+  const setAudioInputPaused = useCallback((paused: boolean) => {
+    audioInputPausedRef.current = paused;
+    if (paused) {
+      setMicLevel(0);
+    }
+    const worklet = workletNodeRef.current;
+    if (worklet) {
+      try {
+        worklet.port.postMessage({ type: paused ? "pause" : "resume" });
+      } catch {
+        // Ignore closed MessagePort errors
+      }
+    }
+  }, []);
+
+  const flushAudioAndFinalizeTurn = useCallback(
+    async (options?: {
+      timeoutMs?: number;
+      stopSessionAfter?: boolean;
+    }): Promise<{
+      receivedFinalTurn: boolean;
+      utterances: FinalizedUtterance[];
+      hadError: boolean;
+    }> => {
+      audioInputPausedRef.current = true;
+      setMicLevel(0);
+
+      const worklet = workletNodeRef.current;
+      if (worklet) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            if (flushWaiterRef.current === finish) {
+              flushWaiterRef.current = null;
+            }
+            resolve();
+          };
+          flushWaiterRef.current = finish;
+          const timer = window.setTimeout(finish, 140);
+          try {
+            worklet.port.postMessage({ type: "flush_and_pause" });
+          } catch {
+            finish();
+          }
+        });
+      }
+
+      const transcriber = transcriberRef.current;
+      const hadActivePartial = partialTranscriptRef.current.trim().length > 0;
+      const waitMs = options?.timeoutMs ?? (hadActivePartial ? 1800 : 450);
+      let receivedFinalTurn = false;
+
+      if (transcriber && statusRef.current === "listening") {
+        const minSeq = turnEventSeqRef.current;
+        try {
+          await transcriber.forceEndpoint();
+        } catch {
+          // Ignore forceEndpoint errors on closing/inactive stream
+        }
+
+        if (turnEventSeqRef.current > minSeq) {
+          receivedFinalTurn = true;
+        } else if (waitMs > 0) {
+          receivedFinalTurn = await new Promise<boolean>((resolve) => {
+            let settled = false;
+            const entry = {
+              minSeq,
+              resolve: (didReceive: boolean) => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(timer);
+                resolve(didReceive);
+              },
+            };
+            const timer = window.setTimeout(() => {
+              endOfTurnWaitersRef.current = endOfTurnWaitersRef.current.filter(
+                (w) => w !== entry,
+              );
+              entry.resolve(false);
+            }, waitMs);
+            endOfTurnWaitersRef.current.push(entry);
+          });
+        }
+      }
+
+      if (options?.stopSessionAfter) {
+        await stopListening();
+      }
+
+      return {
+        receivedFinalTurn,
+        utterances: utterancesRef.current,
+        hadError: statusRef.current === "error",
+      };
+    },
+    [stopListening],
+  );
 
   const getUtteranceAudio = useCallback((utteranceId: string): Int16Array | null => {
     if (!shouldRetainUtteranceAudioRef.current()) {
@@ -1244,6 +1463,7 @@ export function useSpeechTranscription(
     return () => {
       intentionalCloseRef.current = true;
       sessionIdRef.current += 1;
+      settlePendingTurnWaiters(false);
       void releaseAudioCapture();
       retainer.clear();
       const transcriber = transcriberRef.current;
@@ -1252,7 +1472,7 @@ export function useSpeechTranscription(
         void transcriber.close(false).catch(() => {});
       }
     };
-  }, [releaseAudioCapture]);
+  }, [releaseAudioCapture, settlePendingTurnWaiters]);
 
   return {
     status,
@@ -1263,6 +1483,8 @@ export function useSpeechTranscription(
     error,
     startListening,
     stopListening,
+    setAudioInputPaused,
+    flushAudioAndFinalizeTurn,
     clearTranscript,
     dismissError,
     getUtteranceAudio,

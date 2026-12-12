@@ -1,18 +1,22 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   AlertCircle,
   CheckCircle2,
   KeyRound,
+  Loader2,
   MicOff,
   WifiOff,
   X,
 } from "lucide-react";
+import { ConfirmedMessagesPanel } from "./components/ConfirmedMessagesPanel";
 import { FinalizedTranscriptPanel } from "./components/FinalizedTranscriptPanel";
 import { ListeningControls } from "./components/ListeningControls";
 import { LiveTranscriptPanel } from "./components/LiveTranscriptPanel";
 import { MicDiagnostics } from "./components/MicDiagnostics";
 import { SuggestionPanel } from "./components/SuggestionPanel";
+import { usePushToReconstruct } from "./hooks/usePushToReconstruct";
 import { useResponseSuggestions } from "./hooks/useResponseSuggestions";
+import { useSpeechSynthesis } from "./hooks/useSpeechSynthesis";
 import { useSpeechTranscription } from "./hooks/useSpeechTranscription";
 import type { ListeningStatus, TranscriptionErrorCategory } from "./types/transcription";
 
@@ -85,6 +89,8 @@ export default function App() {
     error,
     startListening,
     stopListening,
+    setAudioInputPaused,
+    flushAudioAndFinalizeTurn,
     clearTranscript,
     dismissError,
     getContinuationGroupAudio,
@@ -98,6 +104,7 @@ export default function App() {
     utteranceModes,
     replacedUtteranceKeys,
     liveContext,
+    confirmedMessages,
     confirmedRepliesCount,
     roleOverrides,
     hasPartnerSpeech,
@@ -121,6 +128,8 @@ export default function App() {
     rejectSuggestion,
     toggleUtteranceRole,
     generateNow,
+    flushPendingBuffer,
+    cancelUnconfirmedReconstruction,
     clearSelectedResponse,
     dismissConfirmedNotice,
     dismissError: dismissSuggestionError,
@@ -134,7 +143,76 @@ export default function App() {
 
   retainUtteranceAudioRef.current = mode === "reconstruct";
 
+  const {
+    phase: pushPhase,
+    isTemporaryReconstruct,
+    startHold,
+    releaseHold,
+    interruptHold,
+    completeConfirmation,
+    cancelTemporary,
+  } = usePushToReconstruct({
+    listeningStatus: status,
+    utterances,
+    suggestionStatus,
+    requiresClarification,
+    hasSuggestionError: Boolean(suggestionError),
+    setMode,
+    startListening,
+    stopListening,
+    setAudioInputPaused,
+    flushAudioAndFinalizeTurn,
+    flushPendingBuffer,
+    cancelUnconfirmedReconstruction,
+  });
+
+  const {
+    isSupported: isTtsSupported,
+    engine: ttsEngine,
+    activeDevice: ttsDevice,
+    phase: ttsPhase,
+    activeMessageId,
+    speakingMessageId,
+    spokenMessageIds,
+    blockedAutoplayMessageId,
+    selectedVoice,
+    isPreloading: isTtsPreloading,
+    isModelReady: isTtsModelReady,
+    modelProgress,
+    fallbackNotice,
+    autoplayBlockedNotice,
+    ttsError,
+    speakMessage,
+    stopSpeaking,
+    setSelectedVoice,
+    clearAudioCache,
+    dismissTtsError,
+    dismissFallbackNotice,
+    dismissAutoplayBlockedNotice,
+  } = useSpeechSynthesis();
+
+  const handleConfirmSelected = useCallback(() => {
+    const confirmedTurn = confirmSelectedResponse();
+    if (confirmedTurn) {
+      speakMessage(confirmedTurn, { isAutoPlayback: true });
+      completeConfirmation();
+    }
+  }, [confirmSelectedResponse, speakMessage, completeConfirmation]);
+
+  const handleDismissSuggestionError = useCallback(() => {
+    if (isTemporaryReconstruct) {
+      cancelTemporary();
+      return;
+    }
+    dismissSuggestionError();
+  }, [isTemporaryReconstruct, cancelTemporary, dismissSuggestionError]);
+
   const handleClearAll = () => {
+    if (isTemporaryReconstruct) {
+      cancelTemporary();
+    }
+    stopSpeaking();
+    clearAudioCache();
     clearTranscript();
     resetSuggestions();
   };
@@ -211,30 +289,54 @@ export default function App() {
             NeuroTalk
           </a>
 
-          <div
-            className="flex items-center gap-2.5 text-sm font-medium whitespace-nowrap shrink-0"
-            role="status"
-            aria-live="polite"
-          >
-            {isMicActive ? (
-              <span
-                className="w-2.5 h-2.5 rounded-full bg-emerald-600 animate-pulse motion-reduce:animate-none shrink-0"
-                aria-hidden="true"
-              />
-            ) : status === "error" ? (
-              <AlertCircle
-                className="w-4 h-4 text-red-700 shrink-0"
-                aria-hidden="true"
-              />
-            ) : (
-              <CheckCircle2
-                className="w-4 h-4 text-slate-400 shrink-0"
-                aria-hidden="true"
-              />
-            )}
-            <span className={statusSummary.toneClass}>
-              {statusSummary.label}
-            </span>
+          <div className="flex items-center gap-4 whitespace-nowrap shrink-0">
+            {isTtsSupported &&
+              ttsEngine === "kokoro" &&
+              isTtsPreloading &&
+              !isTtsModelReady && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-slate-500"
+                >
+                  <Loader2
+                    className="w-3.5 h-3.5 text-blue-700 animate-spin motion-reduce:animate-none shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Preparing voice
+                    {typeof modelProgress?.progress === "number"
+                      ? ` (${modelProgress.progress}%)`
+                      : "…"}
+                  </span>
+                </div>
+              )}
+
+            <div
+              className="flex items-center gap-2.5 text-sm font-medium whitespace-nowrap shrink-0"
+              role="status"
+              aria-live="polite"
+            >
+              {isMicActive ? (
+                <span
+                  className="w-2.5 h-2.5 rounded-full bg-emerald-600 animate-pulse motion-reduce:animate-none shrink-0"
+                  aria-hidden="true"
+                />
+              ) : status === "error" ? (
+                <AlertCircle
+                  className="w-4 h-4 text-red-700 shrink-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <CheckCircle2
+                  className="w-4 h-4 text-slate-400 shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+              <span className={statusSummary.toneClass}>
+                {statusSummary.label}
+              </span>
+            </div>
           </div>
         </div>
       </header>
@@ -273,7 +375,13 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setMode("reply")}
+              onClick={() => {
+                if (isTemporaryReconstruct) {
+                  cancelTemporary();
+                } else {
+                  setMode("reply");
+                }
+              }}
               aria-pressed={mode === "reply"}
               className={`min-h-10 px-3.5 py-2 rounded-md text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap cursor-pointer ${
                 mode === "reply"
@@ -294,6 +402,10 @@ export default function App() {
           onStart={() => void startListening()}
           onStop={() => void stopListening()}
           onClear={handleClearAll}
+          pushPhase={pushPhase}
+          onStartHold={startHold}
+          onReleaseHold={releaseHold}
+          onInterruptHold={interruptHold}
         />
 
         <MicDiagnostics />
@@ -367,14 +479,41 @@ export default function App() {
           lastConfirmedResponse={lastConfirmedResponse}
           error={suggestionError}
           hasFinalizedSpeech={hasPartnerSpeech}
+          isTemporaryReconstruct={isTemporaryReconstruct}
           onSelect={selectSuggestion}
           onSaveEdit={saveEditedSuggestion}
-          onConfirmSelected={confirmSelectedResponse}
+          onConfirmSelected={handleConfirmSelected}
           onReject={rejectSuggestion}
           onGenerateNow={generateNow}
           onClearSelected={clearSelectedResponse}
           onDismissConfirmedNotice={dismissConfirmedNotice}
-          onDismissError={dismissSuggestionError}
+          onDismissError={handleDismissSuggestionError}
+          onCancelTemporaryReconstruction={cancelTemporary}
+        />
+
+        <ConfirmedMessagesPanel
+          confirmedMessages={confirmedMessages}
+          isTtsSupported={isTtsSupported}
+          ttsEngine={ttsEngine}
+          activeDevice={ttsDevice}
+          ttsPhase={ttsPhase}
+          activeMessageId={activeMessageId}
+          speakingMessageId={speakingMessageId}
+          spokenMessageIds={spokenMessageIds}
+          blockedAutoplayMessageId={blockedAutoplayMessageId}
+          selectedVoice={selectedVoice}
+          isPreloading={isTtsPreloading}
+          isModelReady={isTtsModelReady}
+          modelProgress={modelProgress}
+          fallbackNotice={fallbackNotice}
+          autoplayBlockedNotice={autoplayBlockedNotice}
+          ttsError={ttsError}
+          onSpeak={speakMessage}
+          onStop={stopSpeaking}
+          onSelectVoice={setSelectedVoice}
+          onDismissFallbackNotice={dismissFallbackNotice}
+          onDismissAutoplayBlockedNotice={dismissAutoplayBlockedNotice}
+          onDismissTtsError={dismissTtsError}
         />
       </main>
     </div>

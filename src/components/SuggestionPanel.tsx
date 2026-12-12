@@ -39,6 +39,7 @@ interface SuggestionPanelProps {
   lastConfirmedResponse: string | null;
   error: SuggestionError | null;
   hasFinalizedSpeech: boolean;
+  isTemporaryReconstruct?: boolean;
   onSelect: (candidate: SuggestedResponse) => void;
   onSaveEdit: (candidateId: string, editedText: string) => void;
   onConfirmSelected: () => void;
@@ -47,6 +48,7 @@ interface SuggestionPanelProps {
   onClearSelected: () => void;
   onDismissConfirmedNotice: () => void;
   onDismissError: () => void;
+  onCancelTemporaryReconstruction?: () => void;
 }
 
 function formatEarlySignal(
@@ -96,7 +98,7 @@ function formatTurnSnippet(text: string, maxLen = 110): string {
 }
 
 export function SuggestionPanel({
-  mode = "reconstruct",
+  mode = "reply",
   liveContext,
   confirmedRepliesCount,
   status,
@@ -114,6 +116,7 @@ export function SuggestionPanel({
   lastConfirmedResponse,
   error,
   hasFinalizedSpeech,
+  isTemporaryReconstruct = false,
   onSelect,
   onSaveEdit,
   onConfirmSelected,
@@ -122,6 +125,7 @@ export function SuggestionPanel({
   onClearSelected,
   onDismissConfirmedNotice,
   onDismissError,
+  onCancelTemporaryReconstruction,
 }: SuggestionPanelProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
@@ -259,20 +263,34 @@ export function SuggestionPanel({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onGenerateNow}
-          disabled={!hasFinalizedSpeech || status === "evaluating"}
-          className="inline-flex items-center justify-center gap-2 min-h-11 px-4 py-2.5 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:text-slate-900 disabled:bg-slate-50 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <RefreshCw
-            className={`w-4 h-4 shrink-0 ${status === "evaluating" ? "animate-spin motion-reduce:animate-none" : ""}`}
-            aria-hidden="true"
-          />
-          <span>
-            {isReconstructMode ? "Reconstruct Now" : "Suggest Replies Now"}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isTemporaryReconstruct && onCancelTemporaryReconstruction && (
+            <button
+              type="button"
+              onClick={onCancelTemporaryReconstruction}
+              aria-label="Cancel reconstruction and return to Partner Reply"
+              className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2.5 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:text-slate-900 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Cancel</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onGenerateNow}
+            disabled={!hasFinalizedSpeech || status === "evaluating"}
+            className="inline-flex items-center justify-center gap-2 min-h-11 px-4 py-2.5 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:text-slate-900 disabled:bg-slate-50 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RefreshCw
+              className={`w-4 h-4 shrink-0 ${status === "evaluating" ? "animate-spin motion-reduce:animate-none" : ""}`}
+              aria-hidden="true"
+            />
+            <span>
+              {isReconstructMode ? "Reconstruct Now" : "Suggest Replies Now"}
+            </span>
+          </button>
+        </div>
       </div>
 
       {contextSummary &&
