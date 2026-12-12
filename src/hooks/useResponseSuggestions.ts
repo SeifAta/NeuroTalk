@@ -15,6 +15,7 @@ import type {
   SuggestionApiResponse,
   SuggestionError,
   SuggestionMode,
+  SuggestionRequestPayload,
   SuggestionStatus,
   SuggestionTargetTurn,
   UtteranceCaptureModes,
@@ -278,6 +279,80 @@ export async function resolvePhoneticEvidenceForTurn({
     }
     parentSignal?.removeEventListener("abort", onParentAbort);
   }
+}
+
+export function buildSuggestionRequestPayload({
+  mode,
+  history,
+  latestFinalUtterance,
+  activePartialText,
+  previousContextSummary,
+  forceSuggest,
+}: {
+  mode: SuggestionMode;
+  history: ConversationTurn[];
+  latestFinalUtterance: ConversationTurn;
+  activePartialText?: string;
+  previousContextSummary: ConversationContextSummary | null;
+  forceSuggest: boolean;
+}): SuggestionRequestPayload {
+  const trimmedPartial = activePartialText?.trim();
+  return {
+    mode,
+    history,
+    latestFinalUtterance,
+    ...(trimmedPartial ? { activePartialText: trimmedPartial } : {}),
+    previousContextSummary,
+    forceSuggest,
+  };
+}
+
+export async function fetchSuggestionsFromServer({
+  mode,
+  history,
+  latestFinalUtterance,
+  activePartialText,
+  previousContextSummary,
+  forceSuggest,
+  signal,
+  fetchFn = fetch,
+}: {
+  mode: SuggestionMode;
+  history: ConversationTurn[];
+  latestFinalUtterance: ConversationTurn;
+  activePartialText?: string;
+  previousContextSummary: ConversationContextSummary | null;
+  forceSuggest: boolean;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+}): Promise<{
+  response: Response;
+  contentType: string | null;
+  rawText: string;
+}> {
+  const payload = buildSuggestionRequestPayload({
+    mode,
+    history,
+    latestFinalUtterance,
+    activePartialText,
+    previousContextSummary,
+    forceSuggest,
+  });
+
+  const response = await fetchFn("/api/suggestions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    redirect: "manual",
+    signal,
+    body: JSON.stringify(payload),
+  });
+
+  const contentType = response.headers.get("content-type");
+  const rawText =
+    response.type === "opaqueredirect" ? "" : await response.text();
+
+  return { response, contentType, rawText };
 }
 
 interface UseResponseSuggestionsParams {
@@ -1104,9 +1179,6 @@ export function useResponseSuggestions({
   const bufferTimerRef = useRef<number | null>(null);
   const assembledGroupsRef = useRef<ContinuationAssemblyGroup[]>([]);
   const recentUnitRef = useRef<RecentEvaluatedUnit | null>(null);
-  const phoneticCacheRef = useRef<Map<string, PhoneticEvidence | null>>(
-    new Map(),
-  );
   const prevListeningStatusRef = useRef<ListeningStatus | undefined>(
     listeningStatus,
   );
@@ -1294,55 +1366,17 @@ export function useResponseSuggestions({
       setRequiresClarification(false);
       setClarificationPrompt(null);
 
-      const overallDeadlineMs = Date.now() + CLIENT_SUGGESTION_TOTAL_BUDGET_MS;
-
       try {
-        const phoneticEvidence =
-          requestMode === "reconstruct"
-            ? await resolvePhoneticEvidenceForTurn({
-                mode: requestMode,
-                targetTurn: nextTargetTurn,
-                getContinuationGroupAudio: getContinuationGroupAudioRef.current,
-                cache: phoneticCacheRef.current,
-                parentSignal: controller.signal,
-                overallDeadlineMs,
-              })
-            : undefined;
-
-        if (
-          !isSuggestionResponseCurrent({
-            aborted: controller.signal.aborted,
-            activeSeq: requestSeqRef.current,
-            responseSeq: mySeq,
-            activeTargetTurnKey: activeRequestTurnKeyRef.current,
-            responseTargetTurnKey: latestFinalUtterance.turnKey,
-          })
-        ) {
-          return;
-        }
-
-        const response = await fetch("/api/suggestions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          cache: "no-store",
-          redirect: "manual",
-          signal: controller.signal,
-          body: JSON.stringify({
+        const { response, contentType, rawText } =
+          await fetchSuggestionsFromServer({
             mode: requestMode,
             history,
             latestFinalUtterance,
-            activePartialText: partialTranscriptRef.current.trim() || undefined,
+            activePartialText: partialTranscriptRef.current,
             previousContextSummary: contextSummaryRef.current,
             forceSuggest,
-            ...(requestMode === "reconstruct" && phoneticEvidence
-              ? { phoneticEvidence }
-              : {}),
-          }),
-        });
-
-        const contentType = response.headers.get("content-type");
-        const rawText =
-          response.type === "opaqueredirect" ? "" : await response.text();
+            signal: controller.signal,
+          });
 
         if (
           !isSuggestionResponseCurrent({
@@ -2576,7 +2610,6 @@ export function useResponseSuggestions({
     abortControllerRef.current = null;
     processedSignaturesRef.current.clear();
     summarizedTurnSignaturesRef.current.clear();
-    phoneticCacheRef.current.clear();
     draftGuardRef.current.reset();
     contextSummaryRef.current = null;
     roleOverridesRef.current = {};

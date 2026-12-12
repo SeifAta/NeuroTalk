@@ -1298,8 +1298,6 @@ async function startServer() {
 
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`NeuroTalk server listening on http://localhost:${PORT}`);
-    // Non-blocking background warmup of persistent phonetic child process
-    void getSharedPhonemeService().warmup();
   });
 
   let shutdownStarted = false;
