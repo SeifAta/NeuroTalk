@@ -1,3 +1,5 @@
+import type { UtteranceAcousticMetadata } from "./transcription";
+
 export type ConversationRole = "speaker" | "user";
 
 /**
@@ -10,6 +12,7 @@ export interface ConversationTurn {
   text: string;
   timestamp: string;
   isFinal: boolean;
+  acousticMetadata?: UtteranceAcousticMetadata;
 }
 
 export type EarlyOpportunitySignal =
@@ -36,15 +39,26 @@ export interface ConversationContextSummary {
   discussionPoints: string[];
 }
 
+export type SuggestionMode = "reconstruct" | "reply";
+
+export type ReconstructionCandidateKind =
+  | "reconstruction"
+  | "alternative"
+  | "clarification";
+
+export type ReconstructionUncertaintyLevel = "clear" | "uncertain";
+
 export interface SuggestedResponse {
   id: string;
   rank: number;
   text: string;
   intentLabel?: string;
+  candidateKind?: ReconstructionCandidateKind;
   relevanceScore: number;
 }
 
 export interface SuggestionRequestPayload {
+  mode?: SuggestionMode;
   history: ConversationTurn[];
   latestFinalUtterance: ConversationTurn;
   activePartialText?: string;
@@ -53,9 +67,14 @@ export interface SuggestionRequestPayload {
 }
 
 export interface SuggestionApiResponse {
+  mode?: SuggestionMode;
   opportunity: OpportunityDecision;
   context: ConversationContextSummary;
   suggestions: SuggestedResponse[];
+  uncertaintyLevel?: ReconstructionUncertaintyLevel;
+  uncertaintyReason?: string;
+  requiresClarification?: boolean;
+  clarificationPrompt?: string;
 }
 
 export type SuggestionStatus =
@@ -70,9 +89,77 @@ export interface SuggestionError {
   message: string;
 }
 
+export type SpeechActKind =
+  | "pure_filler"
+  | "direct_question"
+  | "indirect_request"
+  | "rhetorical_question"
+  | "abandoned_question"
+  | "self_answered_question"
+  | "closure_abandonment"
+  | "passive_backchannel"
+  | "phatic_reaction"
+  | "confirm_or_ack_token"
+  | "routine_status_reply"
+  | "routine_greeting_inquiry"
+  | "declarative_statement"
+  | "brief_fragment";
+
+export type BackchannelCategory =
+  | "none"
+  | "passive_backchannel"
+  | "phatic_reaction"
+  | "confirm_or_ack_token"
+  | "routine_status_reply";
+
+export type OpenPromptOutcome =
+  | "still_open"
+  | "answered_or_resolved"
+  | "topic_shifted"
+  | "abandoned"
+  | "self_answered";
+
+export type OpenPromptKind =
+  | "yn_question"
+  | "wh_question"
+  | "indirect_request"
+  | "greeting_inquiry";
+
+export interface OpenPromptState {
+  activePromptTurn: ConversationTurn | null;
+  promptKind: OpenPromptKind | null;
+  outcome: OpenPromptOutcome;
+  turnsSincePrompt: number;
+}
+
+export interface SuggestionTargetTurn {
+  turnKey: string;
+  turnNumber?: number;
+  startTurnNumber?: number;
+  contributingTurnKeys?: string[];
+  text: string;
+  timestamp: string;
+}
+
+export interface ContinuationAssemblyGroup {
+  targetTurnKey: string;
+  contributingTurnKeys: string[];
+  role?: ConversationRole;
+}
+
+export type SpeakerRoleOverrides = Record<string, ConversationRole>;
+
+export type UtteranceCaptureModes = Record<string, SuggestionMode>;
+
+export type ReconstructedTurnReplacements = Record<string, string[]>;
+
 export interface OpportunityAssessment {
   shouldEvaluate: boolean;
   isShortAcknowledgment: boolean;
   hasPendingPromptInHistory: boolean;
   reason: string;
+  speechAct?: SpeechActKind;
+  backchannelCategory?: BackchannelCategory;
+  promptState?: OpenPromptState;
 }
+

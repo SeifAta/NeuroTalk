@@ -3,8 +3,11 @@ import type {
   ConversationContextSummary,
   ConversationTurn,
   OpportunityDecision,
+  ReconstructionCandidateKind,
+  ReconstructionUncertaintyLevel,
   SuggestedResponse,
   SuggestionApiResponse,
+  SuggestionMode,
   SuggestionRequestPayload,
 } from "../src/types/suggestions.ts";
 
@@ -49,6 +52,7 @@ export class SuggestionServiceError extends Error {
 
 interface RawGeminiCandidate {
   text?: unknown;
+  candidateKind?: unknown;
   intentLabel?: unknown;
   relevanceScore?: unknown;
 }
@@ -63,6 +67,10 @@ interface RawGeminiOutput {
     summaryLine?: unknown;
     discussionPoints?: unknown;
   };
+  uncertaintyLevel?: unknown;
+  uncertaintyReason?: unknown;
+  requiresClarification?: unknown;
+  clarificationPrompt?: unknown;
   candidates?: unknown;
 }
 
@@ -266,6 +274,426 @@ function validateAndRankCandidates(
   return unique;
 }
 
+export interface SoftWordCountBounds {
+  asrWordCount: number;
+  softMinWords: number;
+  softMaxWords: number;
+  hardRejectMaxWords: number;
+  durationMs?: number;
+}
+
+export interface CandidateAcousticFit {
+  candidateWordCount: number;
+  candidateSentenceCount: number;
+  fitsSoftBounds: boolean;
+  severelyOverExpanded: boolean;
+  preservesNegation: boolean;
+  acousticCompatibilityScore: number;
+}
+
+const EXPLICIT_PREDICATE_NEGATION_RE =
+  /\b(?:not|never|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|none|nothing|nobody|nowhere|neither|nor)\b|\bno\b(?!\s*,)/i;
+
+function countTextWords(text: string): number {
+  const cleaned = text.trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).filter(Boolean).length;
+}
+
+function countSentences(text: string): number {
+  const parts = text
+    .trim()
+    .split(/[.!?]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Math.max(1, parts.length);
+}
+
+const DANGLING_INCOMPLETE_END_RE =
+  /\b(?:the|a|an|my|your|our|their|his|her|its|these|those|and|or|but|because|so|if|when|while|although|though|to|for|with|of|at|in|on|from|by|as|is|are|was|were|am|be|been|being|have|has|had|do|does|did|will|would|can|could|should|may|might|must|shall)$/i;
+
+const UNCLOSED_SUBORDINATE_OPENER_RE =
+  /^(?:when|while|if|because|although|though|since|before|after|until|unless)\b/i;
+
+function isCompleteIntelligibleUtteranceForFallback(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed || /[-–—]$/.test(trimmed)) return false;
+
+  const hasQuestionMark = /\?$/.test(trimmed);
+  const noPunct = trimmed.replace(/[.!,?]+$/g, "").trim();
+  if (!noPunct) return false;
+
+  const words = noPunct.split(/\s+/).filter(Boolean);
+  if (words.length < 3) return false;
+  if (words.length === 3 && !hasQuestionMark) return false;
+
+  if (DANGLING_INCOMPLETE_END_RE.test(noPunct)) {
+    return false;
+  }
+
+  if (
+    UNCLOSED_SUBORDINATE_OPENER_RE.test(noPunct) &&
+    !/,\s*\S+/.test(trimmed) &&
+    words.length <= 8
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Derives soft, duration-aware plausible word-count bounds from the verbatim
+ * ASR transcript and genuine AssemblyAI timing metadata (when available).
+ * Allows natural telegraphic repair (e.g., "Pain left." -> "I have pain on my left side.")
+ * while rejecting runaway multi-sentence expansions.
+ */
+export function deriveSoftWordCountBounds(
+  utterance: Pick<ConversationTurn, "text" | "acousticMetadata">,
+): SoftWordCountBounds {
+  const asrWordCount = Math.max(1, countTextWords(utterance.text));
+  const softMinWords = Math.max(1, Math.floor(asrWordCount * 0.45));
+  const baseSoftMax = Math.max(
+    asrWordCount + 6,
+    Math.ceil(asrWordCount * 2.5) + 3,
+  );
+
+  const durationMs = utterance.acousticMetadata?.durationMs;
+  let softMaxWords = baseSoftMax;
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    const durationDerivedMax = Math.max(
+      asrWordCount + 5,
+      Math.ceil((durationMs / 1000) * 5.0) + 4,
+    );
+    softMaxWords = Math.min(
+      baseSoftMax,
+      Math.max(asrWordCount + 5, durationDerivedMax),
+    );
+  }
+
+  return {
+    asrWordCount,
+    softMinWords,
+    softMaxWords,
+    hardRejectMaxWords: softMaxWords + 4,
+    ...(typeof durationMs === "number" && Number.isFinite(durationMs)
+      ? { durationMs }
+      : {}),
+  };
+}
+
+const UNREQUESTED_POLITENESS_PHRASES = [
+  "would like",
+  "i'd like",
+  "could i",
+  "may i",
+  "can i have",
+  "if you don't mind",
+  "thank you",
+];
+
+function tokenizeLowerWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9'\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+export function evaluateCandidateAcousticFit(
+  candidateText: string,
+  utterance: Pick<ConversationTurn, "text" | "acousticMetadata">,
+  bounds?: SoftWordCountBounds,
+): CandidateAcousticFit {
+  const effectiveBounds = bounds ?? deriveSoftWordCountBounds(utterance);
+  const candidateWordCount = countTextWords(candidateText);
+  const candidateSentenceCount = countSentences(candidateText);
+
+  const fitsSoftBounds =
+    candidateWordCount >= effectiveBounds.softMinWords &&
+    candidateWordCount <= effectiveBounds.softMaxWords;
+
+  const singleShortAsrSentence =
+    effectiveBounds.asrWordCount <= 10 && countSentences(utterance.text) === 1;
+  const severelyOverExpanded =
+    candidateWordCount > effectiveBounds.hardRejectMaxWords ||
+    (singleShortAsrSentence && candidateSentenceCount >= 3);
+
+  const asrHasNegation = EXPLICIT_PREDICATE_NEGATION_RE.test(utterance.text);
+  const preservesNegation =
+    !asrHasNegation || EXPLICIT_PREDICATE_NEGATION_RE.test(candidateText);
+
+  let score = 1.0;
+  if (severelyOverExpanded) {
+    score -= 0.65;
+  } else if (!fitsSoftBounds) {
+    const excess =
+      candidateWordCount > effectiveBounds.softMaxWords
+        ? candidateWordCount - effectiveBounds.softMaxWords
+        : effectiveBounds.softMinWords - candidateWordCount;
+    score -= Math.min(0.35, excess * 0.08);
+  }
+  if (!preservesNegation) {
+    score -= 0.7;
+  }
+
+  // Prefer minimal repairs over unnecessary expansions or unrequested politeness padding
+  // when already inside soft bounds (without rejecting valid morphological repairs).
+  const extraWords = Math.max(0, candidateWordCount - effectiveBounds.asrWordCount);
+  if (!severelyOverExpanded && fitsSoftBounds && extraWords > 0) {
+    if (effectiveBounds.asrWordCount <= 4 && extraWords >= 2) {
+      score -= Math.min(0.16, (extraWords - 1) * 0.04);
+    } else if (extraWords >= 3) {
+      score -= Math.min(0.12, (extraWords - 2) * 0.03);
+    }
+
+    const normalizedAsr = ` ${tokenizeLowerWords(utterance.text).join(" ")} `;
+    const normalizedCand = ` ${tokenizeLowerWords(candidateText).join(" ")} `;
+    const addedHedge = UNREQUESTED_POLITENESS_PHRASES.some(
+      (phrase) =>
+        normalizedCand.includes(` ${phrase} `) &&
+        !normalizedAsr.includes(` ${phrase} `),
+    );
+    if (addedHedge) {
+      score -= 0.12;
+    }
+
+    const addedPlease =
+      normalizedCand.includes(" please ") &&
+      !normalizedAsr.includes(" please ");
+    if (addedPlease) {
+      score -= 0.08;
+    }
+  }
+
+  return {
+    candidateWordCount,
+    candidateSentenceCount,
+    fitsSoftBounds,
+    severelyOverExpanded,
+    preservesNegation,
+    acousticCompatibilityScore: Number(Math.max(0, Math.min(1, score)).toFixed(2)),
+  };
+}
+
+export function formatAcousticEvidenceForPrompt(
+  utterance: Pick<ConversationTurn, "text" | "acousticMetadata">,
+): string {
+  const bounds = deriveSoftWordCountBounds(utterance);
+  const meta = utterance.acousticMetadata;
+
+  const parts: string[] = [
+    `ASR words=${bounds.asrWordCount}`,
+    `soft_word_range=${bounds.softMinWords}-${bounds.softMaxWords}`,
+  ];
+
+  if (!meta) {
+    parts.push("per_word_confidence=unavailable", "speech_duration=unavailable");
+    return `Acoustic & timing evidence: ${parts.join(", ")}`;
+  }
+
+  if (typeof meta.durationMs === "number" && Number.isFinite(meta.durationMs)) {
+    parts.push(
+      `speech_duration=${(meta.durationMs / 1000).toFixed(2)}s (${meta.durationMs}ms)`,
+    );
+  } else {
+    parts.push("speech_duration=unavailable");
+  }
+
+  if (typeof meta.avgWordConfidence === "number") {
+    parts.push(`avg_word_confidence=${meta.avgWordConfidence}`);
+  }
+  if (typeof meta.minWordConfidence === "number") {
+    parts.push(`min_word_confidence=${meta.minWordConfidence}`);
+  }
+  if (typeof meta.endOfTurnConfidence === "number") {
+    parts.push(`end_of_turn_confidence=${meta.endOfTurnConfidence}`);
+  }
+  if (meta.lowConfidenceWords && meta.lowConfidenceWords.length > 0) {
+    parts.push(`low_confidence_words=[${meta.lowConfidenceWords.join(", ")}]`);
+  }
+
+  const lines = [`Acoustic & timing evidence: ${parts.join(", ")}`];
+  if (meta.words && meta.words.length > 0 && meta.words.length <= 24) {
+    const wordSummary = meta.words
+      .map((w) => `${w.text}(${w.confidence.toFixed(2)})`)
+      .join(" ");
+    lines.push(`Word confidences: ${wordSummary}`);
+  }
+  return lines.join("\n");
+}
+
+function normalizeCandidateKind(
+  rawKind: unknown,
+  intentLabel: string | undefined,
+  index: number,
+): ReconstructionCandidateKind {
+  if (typeof rawKind === "string") {
+    const normalized = rawKind.trim().toLowerCase();
+    if (normalized === "clarification") return "clarification";
+    if (normalized === "alternative") return "alternative";
+    if (normalized === "reconstruction") return "reconstruction";
+  }
+  if (intentLabel && /clarif/i.test(intentLabel)) {
+    return "clarification";
+  }
+  return index === 0 ? "reconstruction" : "alternative";
+}
+
+function validateAndNormalizeReconstructions(
+  rawCandidates: unknown,
+  turnKey: string,
+  shouldSuggest: boolean,
+  latestFinalUtterance?: Pick<ConversationTurn, "text" | "acousticMetadata">,
+): {
+  suggestions: SuggestedResponse[];
+  extractedClarificationPrompt: string | undefined;
+  constraintViolationReason?: string;
+} {
+  if (!shouldSuggest || !Array.isArray(rawCandidates)) {
+    return { suggestions: [], extractedClarificationPrompt: undefined };
+  }
+
+  const bounds = latestFinalUtterance
+    ? deriveSoftWordCountBounds(latestFinalUtterance)
+    : undefined;
+
+  const parsed: Array<{
+    text: string;
+    candidateKind: ReconstructionCandidateKind;
+    intentLabel: string;
+    relevanceScore: number;
+    effectiveScore: number;
+    compatible: boolean;
+    fit?: CandidateAcousticFit;
+    originalIndex: number;
+  }> = [];
+
+  let extractedClarificationPrompt: string | undefined;
+
+  for (let i = 0; i < rawCandidates.length; i += 1) {
+    const item = rawCandidates[i];
+    if (!item || typeof item !== "object") continue;
+    const rec = item as RawGeminiCandidate;
+    if (typeof rec.text !== "string") continue;
+
+    const text = sanitizeSentenceText(rec.text);
+    if (text.length < 2) continue;
+
+    const rawLabel =
+      typeof rec.intentLabel === "string" && rec.intentLabel.trim()
+        ? rec.intentLabel.trim().slice(0, 36)
+        : undefined;
+    const candidateKind = normalizeCandidateKind(
+      rec.candidateKind,
+      rawLabel,
+      parsed.length,
+    );
+
+    if (candidateKind === "clarification") {
+      if (!extractedClarificationPrompt) {
+        extractedClarificationPrompt = text;
+      }
+      continue;
+    }
+
+    const intentLabel =
+      candidateKind === "reconstruction"
+        ? "Suggested reconstruction"
+        : "Alternative interpretation";
+
+    const relevanceScore =
+      typeof rec.relevanceScore === "number" &&
+      Number.isFinite(rec.relevanceScore)
+        ? Math.max(0, Math.min(1, rec.relevanceScore))
+        : 0.7;
+
+    const fit = latestFinalUtterance
+      ? evaluateCandidateAcousticFit(text, latestFinalUtterance, bounds)
+      : undefined;
+
+    const compatible = fit
+      ? !fit.severelyOverExpanded && fit.preservesNegation
+      : true;
+    const effectiveScore = fit
+      ? Number((relevanceScore * 0.7 + fit.acousticCompatibilityScore * 0.3).toFixed(3))
+      : relevanceScore;
+
+    parsed.push({
+      text,
+      candidateKind,
+      intentLabel,
+      relevanceScore,
+      effectiveScore,
+      compatible,
+      fit,
+      originalIndex: i,
+    });
+  }
+
+  const compatibleCandidates = parsed.filter((c) => c.compatible);
+  let constraintViolationReason: string | undefined;
+  if (parsed.length > 0 && compatibleCandidates.length === 0) {
+    constraintViolationReason =
+      "Candidate reconstructions conflicted with utterance length or negation constraints.";
+  } else if (parsed.length > compatibleCandidates.length) {
+    constraintViolationReason =
+      "Filtered an over-expanded or polarity-reversing reconstruction candidate.";
+  }
+
+  const candidatePool = compatibleCandidates;
+
+  // Rank compatible candidates by combined relevance + acoustic/minimal-repair score,
+  // breaking ties in favor of the model's primary reconstruction.
+  candidatePool.sort((a, b) => {
+    if (b.effectiveScore !== a.effectiveScore) {
+      return b.effectiveScore - a.effectiveScore;
+    }
+    if (a.candidateKind !== b.candidateKind) {
+      return a.candidateKind === "reconstruction" ? -1 : 1;
+    }
+    if (b.relevanceScore !== a.relevanceScore) {
+      return b.relevanceScore - a.relevanceScore;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const seen = new Set<string>();
+  const unique: SuggestedResponse[] = [];
+
+  for (const candidate of candidatePool) {
+    const key = normalizeDuplicateKey(candidate.text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+
+    const assignedKind: ReconstructionCandidateKind =
+      unique.length === 0 ? "reconstruction" : "alternative";
+    const assignedLabel =
+      assignedKind === "reconstruction"
+        ? "Suggested reconstruction"
+        : "Alternative interpretation";
+
+    unique.push({
+      id: `${turnKey}:cand:${unique.length + 1}`,
+      rank: unique.length + 1,
+      text: candidate.text,
+      intentLabel: assignedLabel,
+      candidateKind: assignedKind,
+      relevanceScore: Number(candidate.effectiveScore.toFixed(2)),
+    });
+
+    if (unique.length === REQUIRED_CANDIDATE_COUNT) {
+      break;
+    }
+  }
+
+  return {
+    suggestions: unique,
+    extractedClarificationPrompt,
+    ...(constraintViolationReason ? { constraintViolationReason } : {}),
+  };
+}
+
 function extractQuotedTextFromSummaryPoint(point: string): string {
   const match = point.match(/"([^"]+)"/);
   return match ? match[1].replace(/…$/, "").trim().toLowerCase() : "";
@@ -324,6 +752,7 @@ export function formatConversationForPrompt(
   latestFinalUtterance: ConversationTurn,
   activePartialText?: string,
   previousContextSummary?: ConversationContextSummary | null,
+  mode: SuggestionMode = "reply",
 ): string {
   const hasSummary = Boolean(previousContextSummary);
   const selectedTurns = selectTurnsForPrompt(
@@ -352,18 +781,45 @@ export function formatConversationForPrompt(
   }
 
   const lines = selectedTurns.map((turn) => {
-    const speakerLabel = turn.role === "user" ? "User (confirmed)" : "Speaker";
     const isLatest = turn.turnKey === latestFinalUtterance.turnKey;
+    if (mode === "reconstruct") {
+      if (isLatest) {
+        const latestLabel =
+          turn.role === "user"
+            ? "User ASR (to reconstruct, unconfirmed)"
+            : "Partner";
+        return `[${turn.timestamp}] ${latestLabel} (latest final): ${turn.text}`;
+      }
+      const isConfirmedUser =
+        turn.role === "user" && turn.turnKey.startsWith("user:");
+      const priorLabel =
+        turn.role === "user"
+          ? isConfirmedUser
+            ? "User (confirmed)"
+            : "User ASR (unconfirmed)"
+          : "Partner";
+      return `[${turn.timestamp}] ${priorLabel} (final): ${turn.text}`;
+    }
+
+    const speakerLabel = turn.role === "user" ? "User (confirmed)" : "Speaker";
     const tag = isLatest ? "latest final" : "final";
     return `[${turn.timestamp}] ${speakerLabel} (${tag}): ${turn.text}`;
   });
 
   const trimmedPartial = activePartialText?.trim();
   if (trimmedPartial) {
-    lines.push(`[Live partial — speaker continuing]: ${trimmedPartial}`);
+    lines.push(
+      mode === "reconstruct"
+        ? `[Live partial — user continuing]: ${trimmedPartial}`
+        : `[Live partial — speaker continuing]: ${trimmedPartial}`,
+    );
   }
 
   sections.push(["Transcript (oldest to newest):", ...lines].join("\n"));
+
+  if (mode === "reconstruct") {
+    sections.push(formatAcousticEvidenceForPrompt(latestFinalUtterance));
+  }
 
   return sections.join("\n\n");
 }
@@ -410,10 +866,13 @@ export function parseAndNormalizeGeminiSuggestionText(
   rawText: string,
   turnKey: string,
   options?: {
+    mode?: SuggestionMode;
     previousContextSummary?: ConversationContextSummary | null;
     forceSuggest?: boolean;
+    latestFinalUtterance?: Pick<ConversationTurn, "text" | "acousticMetadata">;
   },
 ): SuggestionApiResponse {
+  const mode: SuggestionMode = options?.mode ?? "reply";
   const parsed = extractJsonPayload(rawText);
   const forceSuggest = Boolean(options?.forceSuggest);
 
@@ -425,6 +884,144 @@ export function parseAndNormalizeGeminiSuggestionText(
     parsed.context,
     options?.previousContextSummary,
   );
+
+  if (mode === "reconstruct") {
+    const {
+      suggestions,
+      extractedClarificationPrompt,
+      constraintViolationReason,
+    } = validateAndNormalizeReconstructions(
+      parsed.candidates,
+      turnKey,
+      opportunity.shouldSuggest,
+      options?.latestFinalUtterance,
+    );
+
+    const rawClarificationPrompt =
+      typeof parsed.clarificationPrompt === "string" &&
+      parsed.clarificationPrompt.trim()
+        ? sanitizeSentenceText(parsed.clarificationPrompt)
+        : undefined;
+    let clarificationPrompt =
+      rawClarificationPrompt || extractedClarificationPrompt;
+
+    const allCandidatesRejectedByConstraints =
+      opportunity.shouldSuggest &&
+      suggestions.length === 0 &&
+      Boolean(constraintViolationReason);
+
+    const meta = options?.latestFinalUtterance?.acousticMetadata;
+    const hasLowAsrConfidence = Boolean(
+      meta &&
+        ((typeof meta.minWordConfidence === "number" &&
+          meta.minWordConfidence < 0.6) ||
+          (typeof meta.avgWordConfidence === "number" &&
+            meta.avgWordConfidence < 0.7)),
+    );
+
+    const rawUncertainty =
+      typeof parsed.uncertaintyLevel === "string"
+        ? parsed.uncertaintyLevel.trim().toLowerCase()
+        : "";
+    let uncertaintyReason =
+      typeof parsed.uncertaintyReason === "string" &&
+      parsed.uncertaintyReason.trim()
+        ? parsed.uncertaintyReason.trim().slice(0, 200)
+        : undefined;
+
+    // Guard against prior context causing the model to suppress an already complete,
+    // intelligible utterance into an unselectable clarification prompt.
+    let finalSuggestions = suggestions;
+    let clarificationOverriddenForIntelligibleUtterance = false;
+    if (
+      opportunity.shouldSuggest &&
+      finalSuggestions.length === 0 &&
+      !allCandidatesRejectedByConstraints &&
+      !hasLowAsrConfidence &&
+      options?.latestFinalUtterance &&
+      isCompleteIntelligibleUtteranceForFallback(
+        options.latestFinalUtterance.text,
+      )
+    ) {
+      const preservedText = sanitizeSentenceText(
+        options.latestFinalUtterance.text,
+      );
+      if (preservedText.length >= 2) {
+        finalSuggestions = [
+          {
+            id: `${turnKey}:cand:1`,
+            rank: 1,
+            text: preservedText,
+            intentLabel: "Suggested reconstruction",
+            candidateKind: "reconstruction",
+            relevanceScore: 0.72,
+          },
+        ];
+        clarificationOverriddenForIntelligibleUtterance = true;
+        if (!uncertaintyReason && (clarificationPrompt || parsed.requiresClarification === true)) {
+          uncertaintyReason =
+            "Kept the recognized utterance as a selectable candidate despite an uncertain context shift.";
+        }
+        clarificationPrompt = undefined;
+      }
+    }
+
+    if (allCandidatesRejectedByConstraints && !clarificationPrompt) {
+      clarificationPrompt =
+        "Could you repeat or clarify what you meant? The recognized words and candidate lengths did not match reliably.";
+    }
+
+    const requiresClarification = clarificationOverriddenForIntelligibleUtterance
+      ? false
+      : parsed.requiresClarification === true ||
+        allCandidatesRejectedByConstraints ||
+        Boolean(extractedClarificationPrompt && finalSuggestions.length === 0) ||
+        Boolean(clarificationPrompt && parsed.requiresClarification !== false);
+
+    const uncertaintyLevel: ReconstructionUncertaintyLevel =
+      rawUncertainty === "uncertain" ||
+      clarificationOverriddenForIntelligibleUtterance ||
+      requiresClarification ||
+      hasLowAsrConfidence ||
+      finalSuggestions.length > 1
+        ? "uncertain"
+        : "clear";
+
+    if (!uncertaintyReason && allCandidatesRejectedByConstraints) {
+      uncertaintyReason = constraintViolationReason;
+    } else if (!uncertaintyReason && hasLowAsrConfidence) {
+      uncertaintyReason =
+        "ASR reported low word-level confidence; review candidate interpretations carefully.";
+    }
+
+    if (
+      opportunity.shouldSuggest &&
+      finalSuggestions.length === 0 &&
+      (!requiresClarification || !clarificationPrompt)
+    ) {
+      throw new SuggestionServiceError(
+        "GEMINI_INCOMPLETE_CANDIDATES",
+        502,
+        "Reconstruction service returned neither a candidate message nor a clarification request.",
+      );
+    }
+
+    return {
+      mode: "reconstruct",
+      opportunity,
+      context,
+      suggestions: opportunity.shouldSuggest ? finalSuggestions : [],
+      uncertaintyLevel,
+      ...(uncertaintyReason ? { uncertaintyReason } : {}),
+      requiresClarification: opportunity.shouldSuggest
+        ? requiresClarification
+        : false,
+      ...(opportunity.shouldSuggest && clarificationPrompt
+        ? { clarificationPrompt }
+        : {}),
+    };
+  }
+
   const suggestions = validateAndRankCandidates(
     parsed.candidates,
     turnKey,
@@ -443,6 +1040,7 @@ export function parseAndNormalizeGeminiSuggestionText(
   }
 
   return {
+    mode: "reply",
     opportunity,
     context,
     suggestions: opportunity.shouldSuggest ? suggestions : [],
@@ -851,17 +1449,134 @@ const SUGGESTION_RESPONSE_SCHEMA = {
   required: ["opportunity", "context", "candidates"],
 } as const;
 
+const RECONSTRUCTION_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    opportunity: {
+      type: Type.OBJECT,
+      properties: {
+        shouldSuggest: { type: Type.BOOLEAN },
+        reason: { type: Type.STRING },
+      },
+      required: ["shouldSuggest", "reason"],
+    },
+    context: {
+      type: Type.OBJECT,
+      properties: {
+        currentTopic: { type: Type.STRING },
+        summaryLine: { type: Type.STRING },
+        discussionPoints: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+      },
+      required: ["currentTopic", "summaryLine", "discussionPoints"],
+    },
+    uncertaintyLevel: {
+      type: Type.STRING,
+    },
+    uncertaintyReason: {
+      type: Type.STRING,
+    },
+    requiresClarification: {
+      type: Type.BOOLEAN,
+    },
+    clarificationPrompt: {
+      type: Type.STRING,
+    },
+    candidates: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          text: { type: Type.STRING },
+          candidateKind: { type: Type.STRING },
+          intentLabel: { type: Type.STRING },
+          relevanceScore: { type: Type.NUMBER },
+        },
+        required: ["text", "candidateKind", "intentLabel", "relevanceScore"],
+      },
+    },
+  },
+  required: [
+    "opportunity",
+    "context",
+    "uncertaintyLevel",
+    "requiresClarification",
+    "candidates",
+  ],
+} as const;
+
 export function buildGeminiRequestConfig(
   payload: SuggestionRequestPayload,
   model: string = GEMINI_MODEL,
   abortSignal?: AbortSignal,
 ) {
+  const mode: SuggestionMode = payload.mode ?? "reply";
   const transcriptBlock = formatConversationForPrompt(
     payload.history,
     payload.latestFinalUtterance,
     payload.activePartialText,
     payload.previousContextSummary,
+    mode,
   );
+
+  if (mode === "reconstruct") {
+    const systemInstruction = [
+      "You are NeuroTalk, an assistive English message-reconstruction engine helping a speaker with dysarthria communicate intelligibly.",
+      "Your task is to infer the most likely intended message that the microphone speaker tried to say — NOT to reply to them as a conversation partner.",
+      "Evidence grounding: You receive the verbatim ASR transcript, preceding conversation context (distinguishing 'User (confirmed)' from 'User ASR (unconfirmed)'), any live partial transcript, and genuine ASR timing/confidence metadata (speech duration, word-level confidence, and soft plausible word-count range when available). You do NOT receive raw audio waveforms or phonetic alignments.",
+      "",
+      "STEP 1 — Context & Factual Grounding:",
+      "- Separate explicitly stated facts from unconfirmed ASR and uncertain cross-turn inferences.",
+      "- Update context: currentTopic (2-6 words), summaryLine (1 brief factual sentence), and up to 3 transcript-grounded discussionPoints.",
+      "- Preserve explicit statements as facts. Represent any inferred cross-turn relationship (such as an unstated destination, person, object, pronoun target, or intention across turns—e.g. 'I want to go home.' followed by 'I don't want to go.') as uncertain or omit the unstated link rather than asserting it as confirmed fact.",
+      "- NEVER treat 'User ASR (unconfirmed)' turns or uncertain context inferences as confirmed facts or hard constraints on subsequent utterances.",
+      payload.forceSuggest
+        ? "- User explicitly requested reconstruction now: set opportunity.shouldSuggest = true with a 1-sentence reason."
+        : [
+            "- Evaluate short meaningful utterances too (e.g., 'Want water', 'Water please', 'Need help', 'Pain left', or short replies like 'I see') -> set opportunity.shouldSuggest = true.",
+            "- Set opportunity.shouldSuggest = false ONLY for pure hesitation/noise with no communicative intent.",
+          ].join("\n"),
+      "",
+      "STEP 2 — Minimal, Acoustic-Constrained Reconstruction & Context Non-Override:",
+      "- Distinguish: (1) what the current utterance actually says, (2) what the user may intend based on context, and (3) what remains uncertain.",
+      "- Treat ASR output as noisy evidence of what was spoken: low-confidence words are stronger candidates for substitution/omission errors, while high-confidence fluent ASR can still occasionally misrecognize dysarthric speech.",
+      "- Prefer minimal repairs and preserve the speaker's original wording whenever the utterance is already understandable.",
+      "- Do NOT automatically add unrequested politeness fillers ('please', 'I would like', 'some', 'thank you') or stylistic expansions not supported by ASR or context. Do NOT penalize brief or telegraphic speech (e.g., 'Want water.', 'Pain left.') merely for grammatical incompleteness (prefer e.g. 'I want water.' or 'Want water.' over 'I would like some water, please.').",
+      "- Use conversational context ONLY to help disambiguate genuinely ambiguous or degraded speech. NEVER let prior context override an already complete, intelligible current utterance (e.g., if the speaker changes topics or asks a clear question such as 'Would you like tea or coffee?' after an earlier incomplete turn), and NEVER reject a complete, intelligible utterance simply because it differs from prior context.",
+      "- Respect the provided soft_word_range (derived from speech duration and ASR word count): allow natural telegraphic repair when helpful (e.g. 'Pain left.' -> 'I have pain on my left side.'), but NEVER produce runaway multi-sentence expansions or unrelated sentences.",
+      "- NEVER add unsupported names, symptoms, medications, dosages, dates, numbers, locations, or intentions.",
+      "- NEVER reverse negation or polarity (e.g., preserve 'don't', 'not', 'no', 'never'). Preserve critical names, numbers, and locations.",
+      "- Do NOT assume grammatical fluency means ASR correctness, and do NOT present a speculative contextual guess as certain.",
+      "",
+      "STEP 3 — Candidate Ranking, Uncertainty & Clarification:",
+      "- Rank up to 3 genuinely distinct candidates by combining minimal deviation from recognized words, acoustic/timing compatibility, ASR word-confidence alignment, and contextual fit (assign relevanceScore 0.0-1.0). Keep concise, faithful candidates ranked ahead of gratuitous expansions.",
+      "- Distinguish candidate types clearly:",
+      "  * Primary minimal repair (candidateKind: 'reconstruction', intentLabel: 'Suggested reconstruction'): Closest plausible intended message compatible with the ASR evidence and timing, preserving original phrasing when already understandable.",
+      "  * Context-supported alternative (candidateKind: 'alternative', intentLabel: 'Alternative interpretation'): Include up to 2 distinct alternatives ONLY when genuine ambiguity exists (for example, low word-confidence or a plausible ASR substitution).",
+      "- Return 1 candidate when intent is clear (uncertaintyLevel: 'clear', requiresClarification: false). NEVER pad to 3 candidates.",
+      "- If the current ASR utterance is complete and intelligible with no credible evidence of ASR corruption, preserve it as a selectable candidate rather than returning candidates = [] with requiresClarification = true (you may set uncertaintyLevel: 'uncertain' with a brief uncertaintyReason if context feels mismatched).",
+      "- Set requiresClarification: true, uncertaintyLevel: 'uncertain', and candidates = [] ONLY when the current utterance itself is too incomplete, degraded, or ambiguous to reconstruct reliably (e.g. cut-off fragments like 'I need the' or very low-confidence garbled words).",
+      "- NEVER place a clarification question inside candidates as though it were the user's intended spoken message.",
+    ].join("\n");
+
+    const prompt = `${transcriptBlock}\n\nReconstruct the intended message for the latest finalized User ASR turn.`;
+
+    return {
+      model,
+      contents: prompt,
+      config: {
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema: RECONSTRUCTION_RESPONSE_SCHEMA,
+        ...(model === FALLBACK_GEMINI_MODEL
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+        ...(abortSignal ? { abortSignal } : {}),
+      },
+    };
+  }
 
   const systemInstruction = [
     "You are NeuroTalk, an assistive English communication engine helping someone with speech difficulties participate in live conversation.",
@@ -918,8 +1633,10 @@ async function invokeGeminiOnce(
     rawText,
     payload.latestFinalUtterance.turnKey,
     {
+      mode: payload.mode ?? "reply",
       previousContextSummary: payload.previousContextSummary,
       forceSuggest: payload.forceSuggest,
+      latestFinalUtterance: payload.latestFinalUtterance,
     },
   );
 }

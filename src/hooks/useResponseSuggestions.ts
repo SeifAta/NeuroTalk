@@ -1,44 +1,86 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FinalizedUtterance } from "../types/transcription";
+import type { FinalizedUtterance, ListeningStatus } from "../types/transcription";
 import type {
+  ContinuationAssemblyGroup,
   ConversationContextSummary,
+  ConversationRole,
   ConversationTurn,
+  EarlyOpportunitySignal,
+  OpportunityAssessment,
+  ReconstructedTurnReplacements,
+  ReconstructionUncertaintyLevel,
+  SpeakerRoleOverrides,
   SuggestedResponse,
   SuggestionApiResponse,
   SuggestionError,
+  SuggestionMode,
   SuggestionStatus,
+  SuggestionTargetTurn,
+  UtteranceCaptureModes,
 } from "../types/suggestions";
 import {
+  assembleContinuationTexts,
+  assessReconstructionOpportunity,
   assessResponseOpportunity,
   buildAllFinalTurns,
+  buildEvaluationTurns,
   buildHistoryForSuggestionRequest,
   buildLiveConversationContext,
+  buildTargetTurnFromGroup,
   classifyPartialSignal,
+  computeContinuationWaitMs,
+  deriveOpenPromptState,
+  isUtteranceIncompleteForEvaluation,
+  mergeAcousticMetadata,
+  reassessAfterRoleChange,
+  reconcileContextSummaryForRoleChange,
+  stepContinuationBuffer,
   syncContextSummaryWithTurn,
+  targetTurnReferencesUtterance,
+  type ContinuationBuffer,
+  type RecentEvaluatedUnit,
 } from "../utils/transcriptProcessing";
-import type { EarlyOpportunitySignal } from "../types/suggestions";
 
 export const EARLY_ASSESSMENT_DEBOUNCE_MS = 450;
+
+export function shouldFlushBufferOnListeningTransition(
+  prevStatus: ListeningStatus | undefined,
+  nextStatus: ListeningStatus | undefined,
+): boolean {
+  return (
+    prevStatus === "listening" &&
+    nextStatus !== undefined &&
+    nextStatus !== "listening"
+  );
+}
 
 interface UseResponseSuggestionsParams {
   utterances: FinalizedUtterance[];
   partialTranscript: string;
+  listeningStatus?: ListeningStatus;
 }
 
 export interface StagedDraft {
   candidateId: string | null;
   text: string;
+  targetTurn: SuggestionTargetTurn | null;
 }
 
 export type ParsedSuggestionHttpResult =
   | {
       kind: "ready";
+      mode?: SuggestionMode;
       context: ConversationContextSummary | null;
       reason: string | null;
       suggestions: SuggestedResponse[];
+      uncertaintyLevel?: ReconstructionUncertaintyLevel;
+      uncertaintyReason?: string;
+      requiresClarification?: boolean;
+      clarificationPrompt?: string;
     }
   | {
       kind: "no_opportunity";
+      mode?: SuggestionMode;
       context: ConversationContextSummary | null;
       reason: string | null;
       suggestions: [];
@@ -84,8 +126,6 @@ export function parseSuggestionHttpResponse(
   const responseType = meta?.responseType ?? "basic";
   const redirected = Boolean(meta?.redirected);
 
-  // Browser `fetch(..., { redirect: "manual" })` exposes cross-origin/auth 302s
-  // as an opaque redirect (`type === "opaqueredirect"`, `status === 0`, empty body).
   if (
     responseType === "opaqueredirect" ||
     redirected ||
@@ -249,25 +289,109 @@ export function parseSuggestionHttpResponse(
       ? parsed.context
       : null;
 
+  const responseMode: SuggestionMode =
+    parsed.mode === "reconstruct" ? "reconstruct" : "reply";
+
   if (!shouldSuggest) {
     return {
       kind: "no_opportunity",
+      mode: responseMode,
       context,
       reason,
       suggestions: [],
     };
   }
 
-  const nextSuggestions = Array.isArray(parsed.suggestions)
+  const rawSuggestions = Array.isArray(parsed.suggestions)
     ? parsed.suggestions
     : [];
 
-  if (nextSuggestions.length === 3) {
+  if (responseMode === "reconstruct") {
+    let extractedClarification: string | undefined;
+    const selectableSuggestions: SuggestedResponse[] = [];
+    for (const candidate of rawSuggestions) {
+      if (!candidate || typeof candidate !== "object") continue;
+      if (candidate.candidateKind === "clarification") {
+        if (!extractedClarification && typeof candidate.text === "string" && candidate.text.trim()) {
+          extractedClarification = candidate.text.trim();
+        }
+        continue;
+      }
+      selectableSuggestions.push(candidate);
+    }
+
+    const clarificationPrompt =
+      typeof parsed.clarificationPrompt === "string" &&
+      parsed.clarificationPrompt.trim()
+        ? parsed.clarificationPrompt.trim()
+        : extractedClarification;
+
+    const requiresClarification =
+      parsed.requiresClarification === true ||
+      Boolean(extractedClarification && selectableSuggestions.length === 0) ||
+      Boolean(clarificationPrompt && parsed.requiresClarification !== false);
+
+    const uncertaintyLevel: ReconstructionUncertaintyLevel =
+      parsed.uncertaintyLevel === "uncertain" ||
+      requiresClarification ||
+      selectableSuggestions.length > 1
+        ? "uncertain"
+        : "clear";
+
+    const uncertaintyReason =
+      typeof parsed.uncertaintyReason === "string" &&
+      parsed.uncertaintyReason.trim()
+        ? parsed.uncertaintyReason.trim()
+        : undefined;
+
+    if (
+      selectableSuggestions.length >= 1 &&
+      selectableSuggestions.length <= 3
+    ) {
+      return {
+        kind: "ready",
+        mode: "reconstruct",
+        context,
+        reason,
+        suggestions: selectableSuggestions,
+        uncertaintyLevel,
+        ...(uncertaintyReason ? { uncertaintyReason } : {}),
+        requiresClarification,
+        ...(clarificationPrompt ? { clarificationPrompt } : {}),
+      };
+    }
+
+    if (requiresClarification && clarificationPrompt && selectableSuggestions.length === 0) {
+      return {
+        kind: "ready",
+        mode: "reconstruct",
+        context,
+        reason,
+        suggestions: [],
+        uncertaintyLevel: "uncertain",
+        ...(uncertaintyReason ? { uncertaintyReason } : {}),
+        requiresClarification: true,
+        clarificationPrompt,
+      };
+    }
+
+    return {
+      kind: "error",
+      error: {
+        code: "INCOMPLETE_SUGGESTIONS",
+        message:
+          "The reconstruction service returned neither candidate messages nor a clarification prompt.",
+      },
+    };
+  }
+
+  if (rawSuggestions.length === 3) {
     return {
       kind: "ready",
+      mode: "reply",
       context,
       reason,
-      suggestions: nextSuggestions,
+      suggestions: rawSuggestions,
     };
   }
 
@@ -284,7 +408,7 @@ export function parseSuggestionHttpResponse(
 /**
  * Synchronous draft-and-confirmation guard so rapid double-clicks or repeated
  * calls within a single render frame cannot confirm the same draft twice, and
- * rejecting a candidate immediately clears any matching staged draft.
+ * every staged/edited draft retains its explicit originating target turn.
  */
 export function createDraftGuard() {
   let staged: StagedDraft | null = null;
@@ -294,10 +418,21 @@ export function createDraftGuard() {
     getCurrent(): StagedDraft | null {
       return staged;
     },
-    stage(candidateId: string | null, text: string): StagedDraft | null {
+    stage(
+      candidateId: string | null,
+      text: string,
+      targetTurn: SuggestionTargetTurn | null = null,
+    ): StagedDraft | null {
       const cleaned = text.trim();
       if (!cleaned) return staged;
-      staged = { candidateId, text: cleaned };
+      const preservedTarget =
+        targetTurn ??
+        (staged && staged.candidateId === candidateId ? staged.targetTurn : null);
+      staged = {
+        candidateId,
+        text: cleaned,
+        targetTurn: preservedTarget,
+      };
       return staged;
     },
     clear(): void {
@@ -311,11 +446,12 @@ export function createDraftGuard() {
       return false;
     },
     consumeForConfirmation(
-      anchorKey: string,
+      fallbackAnchorKey: string,
       timestamp: string,
     ): ConversationTurn | null {
       if (!staged) return null;
       const text = staged.text.trim();
+      const anchorKey = staged.targetTurn?.turnKey || fallbackAnchorKey;
       staged = null;
       if (!text) return null;
       userTurnSeq += 1;
@@ -334,6 +470,348 @@ export function createDraftGuard() {
   };
 }
 
+export interface SuggestionViewSnapshot {
+  status: SuggestionStatus;
+  targetTurn: SuggestionTargetTurn | null;
+  suggestionsTurn: SuggestionTargetTurn | null;
+  suggestions: SuggestedResponse[];
+  opportunityReason: string | null;
+  error: SuggestionError | null;
+  selectedResponse: string | null;
+  selectedDraftTargetTurn: SuggestionTargetTurn | null;
+  uncertaintyLevel?: ReconstructionUncertaintyLevel | null;
+  uncertaintyReason?: string | null;
+  requiresClarification?: boolean;
+  clarificationPrompt?: string | null;
+}
+
+export function createSuggestionTargetTurn(
+  turn: Pick<ConversationTurn, "turnKey" | "text" | "timestamp">,
+  utterances: FinalizedUtterance[],
+): SuggestionTargetTurn {
+  const index = utterances.findIndex((u) => u.id === turn.turnKey);
+  return {
+    turnKey: turn.turnKey,
+    ...(index !== -1 ? { turnNumber: index + 1 } : {}),
+    text: turn.text.trim(),
+    timestamp: turn.timestamp,
+  };
+}
+
+/**
+ * Pure transition for starting a new suggestion evaluation: immediately clears
+ * stale suggestion cards and opportunity metadata while preserving any actively
+ * selected or edited draft and its originating targetTurn.
+ */
+export function beginSuggestionEvaluationState(
+  prev: SuggestionViewSnapshot,
+  nextTargetTurn: SuggestionTargetTurn,
+): SuggestionViewSnapshot {
+  return {
+    ...prev,
+    status: "evaluating",
+    targetTurn: nextTargetTurn,
+    suggestionsTurn: null,
+    suggestions: [],
+    opportunityReason: null,
+    error: null,
+    uncertaintyLevel: null,
+    uncertaintyReason: null,
+    requiresClarification: false,
+    clarificationPrompt: null,
+  };
+}
+
+/**
+ * Pure guard ensuring delayed/superseded HTTP responses can never overwrite
+ * newer target turns or suggestion state.
+ */
+export function isSuggestionResponseCurrent(params: {
+  aborted: boolean;
+  activeSeq: number;
+  responseSeq: number;
+  activeTargetTurnKey: string | null;
+  responseTargetTurnKey: string;
+}): boolean {
+  if (params.aborted) return false;
+  if (params.activeSeq !== params.responseSeq) return false;
+  if (params.activeTargetTurnKey !== params.responseTargetTurnKey) return false;
+  return true;
+}
+
+/**
+ * Pure transition when a finalized utterance is locally classified as
+ * non-evaluating (`shouldEvaluate === false`). Preserves existing suggestions
+ * and any in-flight evaluation while the existing target remains open/valid
+ * (e.g., pure filler or a single listener backchannel), and clears/aborts when
+ * the utterance closes, abandons, resolves, or expires that target.
+ */
+export function resolveSuppressedUtteranceState(params: {
+  prev: SuggestionViewSnapshot;
+  activeRequestTurnKey: string | null;
+  latestTurn: ConversationTurn;
+  priorTurns: ConversationTurn[];
+  utterances: FinalizedUtterance[];
+  assessment: OpportunityAssessment;
+  targetTurnOverride?: SuggestionTargetTurn;
+}): {
+  preserveExistingTarget: boolean;
+  shouldAbortActiveRequest: boolean;
+  nextView: SuggestionViewSnapshot;
+} {
+  const activeAnchorKey =
+    params.activeRequestTurnKey ?? params.prev.suggestionsTurn?.turnKey ?? null;
+  const hasActiveTarget =
+    activeAnchorKey !== null &&
+    (params.prev.status === "evaluating" || params.prev.suggestions.length > 0);
+  const speechAct = params.assessment.speechAct;
+  const closesExplicitly =
+    params.latestTurn.role === "user" ||
+    speechAct === "abandoned_question" ||
+    speechAct === "closure_abandonment" ||
+    speechAct === "self_answered_question";
+
+  let preserveExistingTarget = false;
+  if (hasActiveTarget && !closesExplicitly) {
+    if (speechAct === "pure_filler") {
+      preserveExistingTarget = true;
+    } else {
+      const promptAfter = deriveOpenPromptState([
+        ...params.priorTurns,
+        params.latestTurn,
+      ]);
+      preserveExistingTarget =
+        promptAfter.activePromptTurn?.turnKey === activeAnchorKey;
+    }
+  }
+
+  if (preserveExistingTarget) {
+    return {
+      preserveExistingTarget: true,
+      shouldAbortActiveRequest: false,
+      nextView: params.prev,
+    };
+  }
+
+  const localTarget =
+    params.targetTurnOverride ??
+    createSuggestionTargetTurn(params.latestTurn, params.utterances);
+  return {
+    preserveExistingTarget: false,
+    shouldAbortActiveRequest: true,
+    nextView: {
+      ...params.prev,
+      status: "no_opportunity",
+      targetTurn: localTarget,
+      suggestionsTurn: null,
+      suggestions: [],
+      opportunityReason: params.assessment.reason,
+      error: null,
+      uncertaintyLevel: null,
+      uncertaintyReason: null,
+      requiresClarification: false,
+      clarificationPrompt: null,
+    },
+  };
+}
+
+/**
+ * Pure transition when confirming a selected/edited draft: clears displayed
+ * suggestions and aborts an in-flight request only if the confirmed draft
+ * answers that active target, while leaving newer unrelated targets intact.
+ */
+export function resolveConfirmedDraftView(params: {
+  prev: SuggestionViewSnapshot;
+  activeRequestTurnKey: string | null;
+  answeredTurnKey: string | null;
+}): {
+  shouldClearAnsweredSuggestions: boolean;
+  shouldAbortActiveRequest: boolean;
+  nextView: SuggestionViewSnapshot;
+} {
+  const matchesDisplayedSuggestions =
+    params.answeredTurnKey !== null &&
+    targetTurnReferencesUtterance(
+      params.prev.suggestionsTurn,
+      params.answeredTurnKey,
+    );
+  const matchesActiveRequest =
+    params.answeredTurnKey !== null &&
+    (params.activeRequestTurnKey === params.answeredTurnKey ||
+      (params.activeRequestTurnKey === params.prev.targetTurn?.turnKey &&
+        targetTurnReferencesUtterance(
+          params.prev.targetTurn,
+          params.answeredTurnKey,
+        )));
+  const shouldClearAnsweredSuggestions =
+    matchesDisplayedSuggestions || matchesActiveRequest;
+
+  if (!shouldClearAnsweredSuggestions) {
+    return {
+      shouldClearAnsweredSuggestions: false,
+      shouldAbortActiveRequest: false,
+      nextView: {
+        ...params.prev,
+        selectedResponse: null,
+        selectedDraftTargetTurn: null,
+      },
+    };
+  }
+
+  return {
+    shouldClearAnsweredSuggestions: true,
+    shouldAbortActiveRequest: matchesActiveRequest,
+    nextView: {
+      ...params.prev,
+      status: "no_opportunity",
+      suggestionsTurn: null,
+      suggestions: [],
+      opportunityReason: "Reply confirmed and added to conversation history.",
+      error: null,
+      selectedResponse: null,
+      selectedDraftTargetTurn: null,
+      uncertaintyLevel: null,
+      uncertaintyReason: null,
+      requiresClarification: false,
+      clarificationPrompt: null,
+    },
+  };
+}
+
+/**
+ * Pure transition for toggling (or undoing) manual speaker attribution on a
+ * finalized utterance without mutating raw transcript text.
+ */
+export function applySpeakerRoleOverride(params: {
+  utterance: FinalizedUtterance;
+  utterances: FinalizedUtterance[];
+  userTurns: ConversationTurn[];
+  roleOverrides: SpeakerRoleOverrides;
+  utteranceModes?: UtteranceCaptureModes;
+  activeMode?: SuggestionMode;
+  replacedUtteranceKeys?: ReadonlySet<string>;
+  contextSummary: ConversationContextSummary | null;
+  view: SuggestionViewSnapshot;
+  activeRequestTurnKey: string | null;
+}): {
+  nextRole: ConversationRole;
+  nextRoleOverrides: SpeakerRoleOverrides;
+  allTurns: ConversationTurn[];
+  nextContextSummary: ConversationContextSummary | null;
+  shouldCancelActiveRequest: boolean;
+  shouldClearStagedDraft: boolean;
+  nextView: SuggestionViewSnapshot;
+} {
+  const captureMode: SuggestionMode =
+    params.utteranceModes?.[params.utterance.id] ??
+    params.activeMode ??
+    "reply";
+  const defaultRole: ConversationRole =
+    captureMode === "reconstruct" ? "user" : "speaker";
+  const currentRole: ConversationRole =
+    params.roleOverrides[params.utterance.id] ?? defaultRole;
+  const nextRole: ConversationRole =
+    currentRole === "user" ? "speaker" : "user";
+
+  const nextRoleOverrides: SpeakerRoleOverrides = { ...params.roleOverrides };
+  if (nextRole === defaultRole) {
+    delete nextRoleOverrides[params.utterance.id];
+  } else {
+    nextRoleOverrides[params.utterance.id] = nextRole;
+  }
+
+  const allTurns = buildAllFinalTurns(
+    params.utterances,
+    params.userTurns,
+    nextRoleOverrides,
+    params.utteranceModes,
+    params.replacedUtteranceKeys,
+    params.activeMode ?? "reply",
+  );
+  const changedTurn = allTurns.find((t) => t.turnKey === params.utterance.id);
+  const nextContextSummary = changedTurn
+    ? reconcileContextSummaryForRoleChange(
+        params.contextSummary,
+        changedTurn,
+        allTurns,
+      )
+    : params.contextSummary;
+
+  const activeRequestMatchesGroup =
+    params.activeRequestTurnKey !== null &&
+    (params.activeRequestTurnKey === params.utterance.id ||
+      (params.activeRequestTurnKey === params.view.targetTurn?.turnKey &&
+        targetTurnReferencesUtterance(
+          params.view.targetTurn,
+          params.utterance.id,
+        )));
+
+  const targetsOverriddenTurn =
+    activeRequestMatchesGroup ||
+    targetTurnReferencesUtterance(params.view.targetTurn, params.utterance.id) ||
+    targetTurnReferencesUtterance(
+      params.view.suggestionsTurn,
+      params.utterance.id,
+    );
+
+  const expectedEvalRole: ConversationRole =
+    (params.activeMode ?? "reply") === "reconstruct" ? "user" : "speaker";
+  const movedAwayFromEvaluatedRole = nextRole !== expectedEvalRole;
+
+  const shouldCancelActiveRequest =
+    movedAwayFromEvaluatedRole && targetsOverriddenTurn;
+  const shouldClearStagedDraft =
+    movedAwayFromEvaluatedRole &&
+    targetTurnReferencesUtterance(
+      params.view.selectedDraftTargetTurn,
+      params.utterance.id,
+    );
+
+  let nextView = params.view;
+  if (shouldCancelActiveRequest) {
+    nextView = {
+      ...nextView,
+      status: "no_opportunity",
+      targetTurn: createSuggestionTargetTurn(
+        {
+          turnKey: params.utterance.id,
+          text: params.utterance.text,
+          timestamp: params.utterance.timestamp,
+        },
+        params.utterances,
+      ),
+      suggestionsTurn: null,
+      suggestions: [],
+      opportunityReason:
+        nextRole === "user"
+          ? "Turn marked as your own speech."
+          : "Turn marked as partner speech.",
+      error: null,
+      uncertaintyLevel: null,
+      uncertaintyReason: null,
+      requiresClarification: false,
+      clarificationPrompt: null,
+    };
+  }
+  if (shouldClearStagedDraft) {
+    nextView = {
+      ...nextView,
+      selectedResponse: null,
+      selectedDraftTargetTurn: null,
+    };
+  }
+
+  return {
+    nextRole,
+    nextRoleOverrides,
+    allTurns,
+    nextContextSummary,
+    shouldCancelActiveRequest,
+    shouldClearStagedDraft,
+    nextView,
+  };
+}
+
 function formatClockTime(date: Date): string {
   return date.toLocaleTimeString([], {
     hour: "2-digit",
@@ -346,16 +824,38 @@ function formatClockTime(date: Date): string {
 export function useResponseSuggestions({
   utterances,
   partialTranscript,
+  listeningStatus,
 }: UseResponseSuggestionsParams) {
+  const [mode, setModeState] = useState<SuggestionMode>("reconstruct");
   const [userTurns, setUserTurns] = useState<ConversationTurn[]>([]);
+  const [roleOverrides, setRoleOverrides] = useState<SpeakerRoleOverrides>({});
+  const [utteranceModes, setUtteranceModes] = useState<UtteranceCaptureModes>({});
+  const [reconstructedTurnReplacements, setReconstructedTurnReplacements] =
+    useState<ReconstructedTurnReplacements>({});
   const [status, setStatus] = useState<SuggestionStatus>("idle");
+  const [targetTurn, setTargetTurn] = useState<SuggestionTargetTurn | null>(
+    null,
+  );
+  const [suggestionsTurn, setSuggestionsTurn] =
+    useState<SuggestionTargetTurn | null>(null);
   const [contextSummary, setContextSummary] =
     useState<ConversationContextSummary | null>(null);
   const [opportunityReason, setOpportunityReason] = useState<string | null>(
     null,
   );
   const [suggestions, setSuggestions] = useState<SuggestedResponse[]>([]);
+  const [uncertaintyLevel, setUncertaintyLevel] =
+    useState<ReconstructionUncertaintyLevel | null>(null);
+  const [uncertaintyReason, setUncertaintyReason] = useState<string | null>(
+    null,
+  );
+  const [requiresClarification, setRequiresClarification] = useState(false);
+  const [clarificationPrompt, setClarificationPrompt] = useState<string | null>(
+    null,
+  );
   const [selectedResponse, setSelectedResponse] = useState<string | null>(null);
+  const [selectedDraftTargetTurn, setSelectedDraftTargetTurn] =
+    useState<SuggestionTargetTurn | null>(null);
   const [lastConfirmedResponse, setLastConfirmedResponse] = useState<
     string | null
   >(null);
@@ -368,30 +868,106 @@ export function useResponseSuggestions({
   const draftGuardRef = useRef(createDraftGuard());
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
+  const activeRequestTurnKeyRef = useRef<string | null>(null);
 
+  const pendingBufferRef = useRef<ContinuationBuffer | null>(null);
+  const bufferTimerRef = useRef<number | null>(null);
+  const assembledGroupsRef = useRef<ContinuationAssemblyGroup[]>([]);
+  const recentUnitRef = useRef<RecentEvaluatedUnit | null>(null);
+  const prevListeningStatusRef = useRef<ListeningStatus | undefined>(
+    listeningStatus,
+  );
+
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const partialTranscriptRef = useRef(partialTranscript);
   partialTranscriptRef.current = partialTranscript;
+  const utterancesRef = useRef(utterances);
+  utterancesRef.current = utterances;
+  const userTurnsRef = useRef(userTurns);
+  userTurnsRef.current = userTurns;
+  const roleOverridesRef = useRef(roleOverrides);
+  roleOverridesRef.current = roleOverrides;
+  const utteranceModesRef = useRef(utteranceModes);
+  utteranceModesRef.current = utteranceModes;
+  const reconstructedTurnReplacementsRef = useRef(reconstructedTurnReplacements);
+  reconstructedTurnReplacementsRef.current = reconstructedTurnReplacements;
   const suggestionsRef = useRef(suggestions);
   suggestionsRef.current = suggestions;
+  const targetTurnRef = useRef(targetTurn);
+  targetTurnRef.current = targetTurn;
+  const suggestionsTurnRef = useRef(suggestionsTurn);
+  suggestionsTurnRef.current = suggestionsTurn;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const opportunityReasonRef = useRef(opportunityReason);
+  opportunityReasonRef.current = opportunityReason;
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const selectedResponseRef = useRef(selectedResponse);
+  selectedResponseRef.current = selectedResponse;
+  const selectedDraftTargetTurnRef = useRef(selectedDraftTargetTurn);
+  selectedDraftTargetTurnRef.current = selectedDraftTargetTurn;
   const contextSummaryRef = useRef(contextSummary);
   contextSummaryRef.current = contextSummary;
+  const uncertaintyLevelRef = useRef(uncertaintyLevel);
+  uncertaintyLevelRef.current = uncertaintyLevel;
+  const uncertaintyReasonRef = useRef(uncertaintyReason);
+  uncertaintyReasonRef.current = uncertaintyReason;
+  const requiresClarificationRef = useRef(requiresClarification);
+  requiresClarificationRef.current = requiresClarification;
+  const clarificationPromptRef = useRef(clarificationPrompt);
+  clarificationPromptRef.current = clarificationPrompt;
+
+  const replacedUtteranceKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const replacedList of Object.values(reconstructedTurnReplacements)) {
+      for (const k of replacedList) {
+        keys.add(k);
+      }
+    }
+    return keys;
+  }, [reconstructedTurnReplacements]);
+  const replacedUtteranceKeysRef = useRef(replacedUtteranceKeys);
+  replacedUtteranceKeysRef.current = replacedUtteranceKeys;
 
   const allFinalTurns = useMemo(
-    () => buildAllFinalTurns(utterances, userTurns),
-    [utterances, userTurns],
+    () =>
+      buildAllFinalTurns(
+        utterances,
+        userTurns,
+        roleOverrides,
+        utteranceModes,
+        replacedUtteranceKeys,
+        mode,
+      ),
+    [utterances, userTurns, roleOverrides, utteranceModes, replacedUtteranceKeys, mode],
   );
   const allFinalTurnsRef = useRef(allFinalTurns);
   allFinalTurnsRef.current = allFinalTurns;
 
-  // Merges finalized speaker turns, explicitly confirmed user turns, and at most
-  // one active developing partial turn immediately for live transcript context.
   const immediateLiveContext = useMemo(
-    () => buildLiveConversationContext(utterances, userTurns, partialTranscript),
-    [utterances, userTurns, partialTranscript],
+    () =>
+      buildLiveConversationContext(
+        utterances,
+        userTurns,
+        partialTranscript,
+        roleOverrides,
+        utteranceModes,
+        replacedUtteranceKeys,
+        mode,
+      ),
+    [
+      utterances,
+      userTurns,
+      partialTranscript,
+      roleOverrides,
+      utteranceModes,
+      replacedUtteranceKeys,
+      mode,
+    ],
   );
 
-  // Debounce only the early-opportunity assessment on developing partials so
-  // rapid token updates settle cleanly without flickering or calling Gemini.
   useEffect(() => {
     if (!immediateLiveContext.hasActivePartial) {
       setStabilizedEarlySignal("none");
@@ -428,14 +1004,60 @@ export function useResponseSuggestions({
       history: ConversationTurn[],
       latestFinalUtterance: ConversationTurn,
       forceSuggest: boolean,
+      targetTurnOverride?: SuggestionTargetTurn,
+      requestModeOverride?: SuggestionMode,
     ) => {
+      const requestMode: SuggestionMode =
+        requestModeOverride ?? modeRef.current;
+
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
       const mySeq = ++requestSeqRef.current;
+      activeRequestTurnKeyRef.current = latestFinalUtterance.turnKey;
 
-      setStatus("evaluating");
-      setError(null);
+      const nextTargetTurn =
+        targetTurnOverride ??
+        createSuggestionTargetTurn(
+          latestFinalUtterance,
+          utterancesRef.current,
+        );
+
+      const evaluatingView = beginSuggestionEvaluationState(
+        {
+          status: statusRef.current,
+          targetTurn: targetTurnRef.current,
+          suggestionsTurn: suggestionsTurnRef.current,
+          suggestions: suggestionsRef.current,
+          opportunityReason: opportunityReasonRef.current,
+          error: errorRef.current,
+          selectedResponse: selectedResponseRef.current,
+          selectedDraftTargetTurn: selectedDraftTargetTurnRef.current,
+        },
+        nextTargetTurn,
+      );
+
+      targetTurnRef.current = evaluatingView.targetTurn;
+      suggestionsTurnRef.current = evaluatingView.suggestionsTurn;
+      suggestionsRef.current = evaluatingView.suggestions;
+      opportunityReasonRef.current = evaluatingView.opportunityReason;
+      statusRef.current = evaluatingView.status;
+      errorRef.current = evaluatingView.error;
+      uncertaintyLevelRef.current = null;
+      uncertaintyReasonRef.current = null;
+      requiresClarificationRef.current = false;
+      clarificationPromptRef.current = null;
+
+      setTargetTurn(evaluatingView.targetTurn);
+      setSuggestionsTurn(evaluatingView.suggestionsTurn);
+      setSuggestions(evaluatingView.suggestions);
+      setOpportunityReason(evaluatingView.opportunityReason);
+      setStatus(evaluatingView.status);
+      setError(evaluatingView.error);
+      setUncertaintyLevel(null);
+      setUncertaintyReason(null);
+      setRequiresClarification(false);
+      setClarificationPrompt(null);
 
       try {
         const response = await fetch("/api/suggestions", {
@@ -445,6 +1067,7 @@ export function useResponseSuggestions({
           redirect: "manual",
           signal: controller.signal,
           body: JSON.stringify({
+            mode: requestMode,
             history,
             latestFinalUtterance,
             activePartialText: partialTranscriptRef.current.trim() || undefined,
@@ -456,7 +1079,16 @@ export function useResponseSuggestions({
         const contentType = response.headers.get("content-type");
         const rawText =
           response.type === "opaqueredirect" ? "" : await response.text();
-        if (controller.signal.aborted || requestSeqRef.current !== mySeq) {
+
+        if (
+          !isSuggestionResponseCurrent({
+            aborted: controller.signal.aborted,
+            activeSeq: requestSeqRef.current,
+            responseSeq: mySeq,
+            activeTargetTurnKey: activeRequestTurnKeyRef.current,
+            responseTargetTurnKey: latestFinalUtterance.turnKey,
+          })
+        ) {
           return;
         }
 
@@ -479,14 +1111,21 @@ export function useResponseSuggestions({
             responseType: response.type,
             contentType,
           });
+          activeRequestTurnKeyRef.current = null;
+          errorRef.current = parsedResult.error;
+          suggestionsRef.current = [];
+          suggestionsTurnRef.current = null;
+          targetTurnRef.current = nextTargetTurn;
+          statusRef.current = "error";
           setError(parsedResult.error);
           setSuggestions([]);
+          setSuggestionsTurn(null);
+          setTargetTurn(nextTargetTurn);
           setStatus("error");
           return;
         }
 
-        // Record every turn included in this request as summarized, then replay any
-        // turns confirmed or finalized while the request was in flight onto parsed.context.
+        activeRequestTurnKeyRef.current = null;
         for (const sentTurn of history) {
           summarizedTurnSignaturesRef.current.set(sentTurn.turnKey, sentTurn.text);
         }
@@ -495,9 +1134,29 @@ export function useResponseSuggestions({
           latestFinalUtterance.text,
         );
 
+        const skipSpeculativeClarificationContext =
+          mode === "reconstruct" &&
+          parsedResult.kind === "ready" &&
+          Boolean(parsedResult.requiresClarification) &&
+          parsedResult.suggestions.length === 0;
+
         let nextSummary: ConversationContextSummary | null =
-          parsedResult.context ?? contextSummaryRef.current;
-        for (const turn of allFinalTurnsRef.current) {
+          skipSpeculativeClarificationContext
+            ? contextSummaryRef.current
+            : (parsedResult.context ?? contextSummaryRef.current);
+        const bufferedKeys = new Set(
+          (pendingBufferRef.current?.turns ?? []).map((t) => t.turnKey),
+        );
+        const evaluationTurns = buildEvaluationTurns(
+          allFinalTurnsRef.current,
+          assembledGroupsRef.current,
+        );
+        for (const turn of evaluationTurns) {
+          if (bufferedKeys.has(turn.turnKey)) continue;
+          // Do not promote unconfirmed user ASR text as verified context
+          if (turn.role === "user" && !turn.turnKey.startsWith("user:")) {
+            continue;
+          }
           if (summarizedTurnSignaturesRef.current.get(turn.turnKey) !== turn.text) {
             nextSummary = syncContextSummaryWithTurn(nextSummary, turn);
           }
@@ -507,30 +1166,82 @@ export function useResponseSuggestions({
           setContextSummary(nextSummary);
         }
 
+        targetTurnRef.current = nextTargetTurn;
+        opportunityReasonRef.current = parsedResult.reason;
+        setTargetTurn(nextTargetTurn);
         setOpportunityReason(parsedResult.reason);
 
         if (parsedResult.kind === "ready") {
+          const nextUncertaintyLevel = parsedResult.uncertaintyLevel ?? null;
+          const nextUncertaintyReason = parsedResult.uncertaintyReason ?? null;
+          const nextRequiresClarification = Boolean(
+            parsedResult.requiresClarification,
+          );
+          const nextClarificationPrompt =
+            parsedResult.clarificationPrompt ?? null;
+
+          suggestionsRef.current = parsedResult.suggestions;
+          suggestionsTurnRef.current = nextTargetTurn;
+          statusRef.current = "ready";
+          uncertaintyLevelRef.current = nextUncertaintyLevel;
+          uncertaintyReasonRef.current = nextUncertaintyReason;
+          requiresClarificationRef.current = nextRequiresClarification;
+          clarificationPromptRef.current = nextClarificationPrompt;
+
           setSuggestions(parsedResult.suggestions);
+          setSuggestionsTurn(nextTargetTurn);
           setStatus("ready");
+          setUncertaintyLevel(nextUncertaintyLevel);
+          setUncertaintyReason(nextUncertaintyReason);
+          setRequiresClarification(nextRequiresClarification);
+          setClarificationPrompt(nextClarificationPrompt);
         } else {
+          suggestionsRef.current = [];
+          suggestionsTurnRef.current = null;
+          statusRef.current = "no_opportunity";
+          uncertaintyLevelRef.current = null;
+          uncertaintyReasonRef.current = null;
+          requiresClarificationRef.current = false;
+          clarificationPromptRef.current = null;
+
           setSuggestions([]);
+          setSuggestionsTurn(null);
           setStatus("no_opportunity");
+          setUncertaintyLevel(null);
+          setUncertaintyReason(null);
+          setRequiresClarification(false);
+          setClarificationPrompt(null);
         }
       } catch (err) {
         if (
           (err as { name?: string })?.name === "AbortError" ||
-          requestSeqRef.current !== mySeq
+          !isSuggestionResponseCurrent({
+            aborted: controller.signal.aborted,
+            activeSeq: requestSeqRef.current,
+            responseSeq: mySeq,
+            activeTargetTurnKey: activeRequestTurnKeyRef.current,
+            responseTargetTurnKey: latestFinalUtterance.turnKey,
+          })
         ) {
           return;
         }
-        setError({
+        activeRequestTurnKeyRef.current = null;
+        const networkError: SuggestionError = {
           code: "NETWORK_ERROR",
           message:
             err instanceof Error
               ? `Network error: ${err.message}`
               : "Could not reach the suggestion service.",
-        });
+        };
+        errorRef.current = networkError;
+        suggestionsRef.current = [];
+        suggestionsTurnRef.current = null;
+        targetTurnRef.current = nextTargetTurn;
+        statusRef.current = "error";
+        setError(networkError);
         setSuggestions([]);
+        setSuggestionsTurn(null);
+        setTargetTurn(nextTargetTurn);
         setStatus("error");
       } finally {
         if (abortControllerRef.current === controller) {
@@ -541,11 +1252,287 @@ export function useResponseSuggestions({
     [],
   );
 
-  // Finalized utterances are the primary trigger for suggestion generation.
+  const clearBufferTimer = useCallback(() => {
+    if (bufferTimerRef.current !== null) {
+      window.clearTimeout(bufferTimerRef.current);
+      bufferTimerRef.current = null;
+    }
+  }, []);
+
+  const evaluateAssembledTurns = useCallback(
+    (
+      turns: ConversationTurn[],
+      options?: { invalidatedPreviousTurnKey?: string | null },
+    ) => {
+      if (turns.length === 0) return;
+
+      const tailTurn = turns[turns.length - 1];
+      const contributingKeys = turns.map((t) => t.turnKey);
+      const evalMode: SuggestionMode =
+        utteranceModesRef.current[tailTurn.turnKey] ?? modeRef.current;
+
+      if (turns.length > 1) {
+        const keySet = new Set(contributingKeys);
+        assembledGroupsRef.current = [
+          ...assembledGroupsRef.current.filter(
+            (g) =>
+              !g.contributingTurnKeys.some((k) => keySet.has(k)) &&
+              !keySet.has(g.targetTurnKey),
+          ),
+          {
+            targetTurnKey: tailTurn.turnKey,
+            contributingTurnKeys: contributingKeys,
+            role: tailTurn.role,
+          },
+        ];
+        for (const key of contributingKeys) {
+          summarizedTurnSignaturesRef.current.delete(key);
+        }
+      }
+
+      if (options?.invalidatedPreviousTurnKey) {
+        const prevKey = options.invalidatedPreviousTurnKey;
+        const stagedGuardTarget =
+          draftGuardRef.current.getCurrent()?.targetTurn ?? null;
+        if (
+          targetTurnReferencesUtterance(
+            selectedDraftTargetTurnRef.current,
+            prevKey,
+          ) ||
+          targetTurnReferencesUtterance(stagedGuardTarget, prevKey)
+        ) {
+          draftGuardRef.current.clear();
+          selectedResponseRef.current = null;
+          selectedDraftTargetTurnRef.current = null;
+          setSelectedResponse(null);
+          setSelectedDraftTargetTurn(null);
+        }
+        summarizedTurnSignaturesRef.current.delete(prevKey);
+      }
+
+      const activeEvalRole: ConversationRole =
+        evalMode === "reconstruct" ? "user" : "speaker";
+      if (
+        tailTurn.role === activeEvalRole &&
+        !tailTurn.turnKey.startsWith("user:")
+      ) {
+        recentUnitRef.current = {
+          turns,
+          arrivedAtMs: Date.now(),
+        };
+      }
+
+      const evaluationTurns = buildEvaluationTurns(
+        allFinalTurnsRef.current,
+        assembledGroupsRef.current,
+      );
+      const targetIndex = evaluationTurns.findIndex(
+        (t) => t.turnKey === tailTurn.turnKey,
+      );
+      const effectiveTurns =
+        targetIndex !== -1
+          ? evaluationTurns.slice(0, targetIndex + 1)
+          : [...evaluationTurns, tailTurn];
+
+      const fallbackAcoustic =
+        targetIndex === -1 ? mergeAcousticMetadata(turns) : undefined;
+      const resolvedTailTurn: ConversationTurn =
+        targetIndex !== -1
+          ? evaluationTurns[targetIndex]
+          : {
+              ...tailTurn,
+              text: assembleContinuationTexts(turns.map((t) => t.text)),
+              ...(fallbackAcoustic ? { acousticMetadata: fallbackAcoustic } : {}),
+            };
+      const priorTurns = effectiveTurns.slice(0, -1);
+
+      const assessment =
+        evalMode === "reconstruct"
+          ? assessReconstructionOpportunity(resolvedTailTurn)
+          : assessResponseOpportunity(resolvedTailTurn, priorTurns);
+      const targetMeta = buildTargetTurnFromGroup(turns, utterancesRef.current);
+
+      if (!assessment.shouldEvaluate) {
+        const currentView: SuggestionViewSnapshot = {
+          status: statusRef.current,
+          targetTurn: targetTurnRef.current,
+          suggestionsTurn: suggestionsTurnRef.current,
+          suggestions: suggestionsRef.current,
+          opportunityReason: opportunityReasonRef.current,
+          error: errorRef.current,
+          selectedResponse: selectedResponseRef.current,
+          selectedDraftTargetTurn: selectedDraftTargetTurnRef.current,
+        };
+
+        const suppressed = resolveSuppressedUtteranceState({
+          prev: currentView,
+          activeRequestTurnKey: activeRequestTurnKeyRef.current,
+          latestTurn: resolvedTailTurn,
+          priorTurns,
+          utterances: utterancesRef.current,
+          assessment,
+          targetTurnOverride: targetMeta,
+        });
+
+        if (!suppressed.preserveExistingTarget) {
+          if (suppressed.shouldAbortActiveRequest) {
+            requestSeqRef.current += 1;
+            activeRequestTurnKeyRef.current = null;
+            abortControllerRef.current?.abort();
+          }
+
+          errorRef.current = suppressed.nextView.error;
+          targetTurnRef.current = suppressed.nextView.targetTurn;
+          suggestionsTurnRef.current = suppressed.nextView.suggestionsTurn;
+          suggestionsRef.current = suppressed.nextView.suggestions;
+          opportunityReasonRef.current = suppressed.nextView.opportunityReason;
+          statusRef.current = suppressed.nextView.status;
+          uncertaintyLevelRef.current = null;
+          uncertaintyReasonRef.current = null;
+          requiresClarificationRef.current = false;
+          clarificationPromptRef.current = null;
+
+          setError(suppressed.nextView.error);
+          setTargetTurn(suppressed.nextView.targetTurn);
+          setSuggestionsTurn(suppressed.nextView.suggestionsTurn);
+          setSuggestions(suppressed.nextView.suggestions);
+          setOpportunityReason(suppressed.nextView.opportunityReason);
+          setStatus(suppressed.nextView.status);
+          setUncertaintyLevel(null);
+          setUncertaintyReason(null);
+          setRequiresClarification(false);
+          setClarificationPrompt(null);
+        }
+
+        if (
+          !(
+            resolvedTailTurn.role === "user" &&
+            !resolvedTailTurn.turnKey.startsWith("user:")
+          )
+        ) {
+          const synced = syncContextSummaryWithTurn(
+            contextSummaryRef.current,
+            resolvedTailTurn,
+          );
+          if (synced !== contextSummaryRef.current) {
+            contextSummaryRef.current = synced;
+            setContextSummary(synced);
+          }
+        }
+        return;
+      }
+
+      const historyForRequest = buildHistoryForSuggestionRequest(
+        effectiveTurns,
+        summarizedTurnSignaturesRef.current,
+        { hasContextSummary: Boolean(contextSummaryRef.current) },
+      );
+      void requestSuggestions(
+        historyForRequest,
+        resolvedTailTurn,
+        false,
+        targetMeta,
+        evalMode,
+      );
+    },
+    [requestSuggestions],
+  );
+
+  const flushPendingBuffer = useCallback(() => {
+    clearBufferTimer();
+    const buffered = pendingBufferRef.current;
+    if (!buffered || buffered.turns.length === 0) {
+      pendingBufferRef.current = null;
+      return;
+    }
+    pendingBufferRef.current = null;
+    evaluateAssembledTurns(buffered.turns);
+  }, [clearBufferTimer, evaluateAssembledTurns]);
+
+  const scheduleBufferFlush = useCallback(
+    (buffer: ContinuationBuffer, waitMs: number) => {
+      clearBufferTimer();
+      pendingBufferRef.current = buffer;
+
+      const onTimeout = () => {
+        bufferTimerRef.current = null;
+        const currentBuffer = pendingBufferRef.current;
+        if (!currentBuffer) return;
+
+        const nowMs = Date.now();
+        const hasActivePartial = partialTranscriptRef.current.trim().length > 0;
+        const extendedWait = hasActivePartial
+          ? computeContinuationWaitMs(currentBuffer, nowMs, {
+              hasActivePartial: true,
+            })
+          : 0;
+
+        if (extendedWait > 0) {
+          bufferTimerRef.current = window.setTimeout(onTimeout, extendedWait);
+          return;
+        }
+
+        pendingBufferRef.current = null;
+        evaluateAssembledTurns(currentBuffer.turns);
+      };
+
+      bufferTimerRef.current = window.setTimeout(onTimeout, Math.max(0, waitMs));
+    },
+    [clearBufferTimer, evaluateAssembledTurns],
+  );
+
+  // Flush any pending continuation group when microphone stops or restarts.
+  useEffect(() => {
+    const prev = prevListeningStatusRef.current;
+    prevListeningStatusRef.current = listeningStatus;
+
+    if (shouldFlushBufferOnListeningTransition(prev, listeningStatus)) {
+      flushPendingBuffer();
+    } else if (
+      (prev === "idle" || prev === "error" || prev === "stopping") &&
+      (listeningStatus === "requesting_permission" ||
+        listeningStatus === "connecting" ||
+        listeningStatus === "listening")
+    ) {
+      recentUnitRef.current = null;
+    }
+  }, [listeningStatus, flushPendingBuffer]);
+
+  // Finalized utterances are the primary trigger for continuation buffering and evaluation.
   useEffect(() => {
     if (utterances.length === 0) {
       return;
     }
+
+    // Ensure every finalized utterance in the array has an explicit capture mode
+    // before synchronously evaluating or updating refs, preventing complete
+    // sentences from transiently falling back to partner ("speaker") speech.
+    let modesChanged = false;
+    let nextModes = utteranceModesRef.current;
+    for (const u of utterances) {
+      if (!nextModes[u.id]) {
+        if (!modesChanged) {
+          nextModes = { ...nextModes };
+          modesChanged = true;
+        }
+        nextModes[u.id] = modeRef.current;
+      }
+    }
+    if (modesChanged) {
+      utteranceModesRef.current = nextModes;
+      setUtteranceModes(nextModes);
+    }
+
+    // Synchronously refresh allFinalTurnsRef so immediate flush_now evaluations
+    // in the same effect cycle see the up-to-date capture mode and role.
+    allFinalTurnsRef.current = buildAllFinalTurns(
+      utterances,
+      userTurnsRef.current,
+      roleOverridesRef.current,
+      utteranceModesRef.current,
+      replacedUtteranceKeysRef.current,
+      modeRef.current,
+    );
 
     const latest = utterances[utterances.length - 1];
     const normalizedText = latest.text.trim();
@@ -553,69 +1540,157 @@ export function useResponseSuggestions({
       return;
     }
 
-    // Prevent duplicate processing of the same finalized utterance id + text.
     const previousSignature = processedSignaturesRef.current.get(latest.id);
     if (previousSignature === normalizedText) {
       return;
     }
     processedSignaturesRef.current.set(latest.id, normalizedText);
 
+    const captureMode: SuggestionMode =
+      utteranceModesRef.current[latest.id] ?? modeRef.current;
+
+    const defaultRole: ConversationRole =
+      captureMode === "reconstruct" ? "user" : "speaker";
+    const latestRole: ConversationRole =
+      roleOverridesRef.current[latest.id] ?? defaultRole;
+
     const latestFinalTurn: ConversationTurn = {
       turnKey: latest.id,
-      role: "speaker",
+      role: latestRole,
       text: normalizedText,
       timestamp: latest.timestamp,
       isFinal: true,
+      ...(latest.acousticMetadata
+        ? { acousticMetadata: latest.acousticMetadata }
+        : {}),
     };
 
-    const priorTurns = allFinalTurnsRef.current.filter(
-      (turn) => turn.turnKey !== latest.id,
-    );
-
-    const assessment = assessResponseOpportunity(latestFinalTurn, priorTurns);
-
-    if (!assessment.shouldEvaluate) {
-      abortControllerRef.current?.abort();
-      setError(null);
-      setSuggestions([]);
-      setOpportunityReason(assessment.reason);
-      setStatus("no_opportunity");
-
-      // Synchronize compact context summary locally with non-filler skipped turns
-      // without issuing an extra Gemini request.
-      const synced = syncContextSummaryWithTurn(
-        contextSummaryRef.current,
-        latestFinalTurn,
-      );
-      if (synced !== contextSummaryRef.current) {
-        contextSummaryRef.current = synced;
-        setContextSummary(synced);
-      }
-      return;
+    // If AssemblyAI re-emitted the same turn_order with formatting punctuation,
+    // update any matching entry inside the pending buffer or recent unit in place.
+    if (
+      pendingBufferRef.current?.turns.some((t) => t.turnKey === latest.id)
+    ) {
+      pendingBufferRef.current = {
+        ...pendingBufferRef.current,
+        turns: pendingBufferRef.current.turns.map((t) =>
+          t.turnKey === latest.id ? latestFinalTurn : t,
+        ),
+      };
+    }
+    if (recentUnitRef.current?.turns.some((t) => t.turnKey === latest.id)) {
+      recentUnitRef.current = {
+        ...recentUnitRef.current,
+        turns: recentUnitRef.current.turns.map((t) =>
+          t.turnKey === latest.id ? latestFinalTurn : t,
+        ),
+      };
     }
 
-    const historyForRequest = buildHistoryForSuggestionRequest(
-      allFinalTurnsRef.current,
-      summarizedTurnSignaturesRef.current,
-      { hasContextSummary: Boolean(contextSummaryRef.current) },
-    );
-    void requestSuggestions(historyForRequest, latestFinalTurn, false);
-  }, [utterances, requestSuggestions]);
+    const nowMs = Date.now();
+    const recent = recentUnitRef.current;
+    const recentTailKey = recent?.turns[recent.turns.length - 1]?.turnKey;
+    const allTurnsNow = allFinalTurnsRef.current;
+    const recentIdx = recentTailKey
+      ? allTurnsNow.findIndex((t) => t.turnKey === recentTailKey)
+      : -1;
+    const latestIdx = allTurnsNow.findIndex((t) => t.turnKey === latest.id);
+    const hasInterveningUserTurn =
+      recentIdx !== -1 &&
+      latestIdx > recentIdx + 1 &&
+      allTurnsNow.slice(recentIdx + 1, latestIdx).some((t) =>
+        captureMode === "reconstruct"
+          ? t.role !== "user" || t.turnKey.startsWith("user:")
+          : t.role === "user",
+      );
 
-  // Selecting only stages the candidate for review/copy/editing; it NEVER records
-  // the response into conversation history.
+    const step = stepContinuationBuffer({
+      buffer: pendingBufferRef.current,
+      recentUnit: recent,
+      nextTurn: latestFinalTurn,
+      nowMs,
+      hasInterveningUserTurn,
+      mode: captureMode,
+    });
+
+    switch (step.kind) {
+      case "hold": {
+        scheduleBufferFlush(step.buffer, step.waitMs);
+        break;
+      }
+      case "ignore_filler_keep_buffer": {
+        if (
+          !(
+            latestFinalTurn.role === "user" &&
+            !latestFinalTurn.turnKey.startsWith("user:")
+          )
+        ) {
+          const synced = syncContextSummaryWithTurn(
+            contextSummaryRef.current,
+            latestFinalTurn,
+          );
+          if (synced !== contextSummaryRef.current) {
+            contextSummaryRef.current = synced;
+            setContextSummary(synced);
+          }
+        }
+        break;
+      }
+      case "flush_and_hold_next": {
+        clearBufferTimer();
+        pendingBufferRef.current = null;
+        evaluateAssembledTurns(step.flushedTurns);
+        scheduleBufferFlush(step.nextBuffer, step.waitMs);
+        break;
+      }
+      case "flush_previous_then_evaluate_next": {
+        clearBufferTimer();
+        pendingBufferRef.current = null;
+        evaluateAssembledTurns(step.flushedTurns);
+        evaluateAssembledTurns([step.nextTurn]);
+        break;
+      }
+      case "flush_now": {
+        clearBufferTimer();
+        pendingBufferRef.current = null;
+        evaluateAssembledTurns(step.turnsToEvaluate, {
+          invalidatedPreviousTurnKey: step.invalidatedPreviousTurnKey,
+        });
+        break;
+      }
+    }
+  }, [
+    utterances,
+    clearBufferTimer,
+    evaluateAssembledTurns,
+    scheduleBufferFlush,
+  ]);
+
   const selectSuggestion = useCallback((candidate: SuggestedResponse) => {
-    const staged = draftGuardRef.current.stage(candidate.id, candidate.text);
+    const originatingTurn =
+      suggestionsTurnRef.current ?? targetTurnRef.current ?? null;
+    const staged = draftGuardRef.current.stage(
+      candidate.id,
+      candidate.text,
+      originatingTurn,
+    );
     if (!staged) return;
     setSelectedResponse(staged.text);
+    setSelectedDraftTargetTurn(staged.targetTurn);
     setLastConfirmedResponse(null);
   }, []);
 
-  // Editing updates the staged selection (and candidate row text) without adding
-  // to conversation history until explicitly confirmed.
   const saveEditedSuggestion = useCallback(
     (candidateId: string, editedText: string) => {
-      const staged = draftGuardRef.current.stage(candidateId, editedText);
+      const originatingTurn =
+        suggestionsTurnRef.current ??
+        draftGuardRef.current.getCurrent()?.targetTurn ??
+        targetTurnRef.current ??
+        null;
+      const staged = draftGuardRef.current.stage(
+        candidateId,
+        editedText,
+        originatingTurn,
+      );
       if (!staged) return;
 
       setSuggestions((prev) =>
@@ -624,77 +1699,591 @@ export function useResponseSuggestions({
         ),
       );
       setSelectedResponse(staged.text);
+      setSelectedDraftTargetTurn(staged.targetTurn);
       setLastConfirmedResponse(null);
     },
     [],
   );
 
-  // Explicit confirmation is the ONLY path that adds a user reply to rolling
-  // conversation history. Synchronous draftGuardRef prevents double-confirmations.
   const confirmSelectedResponse = useCallback(() => {
-    const lastSpeakerTurn = [...utterances]
+    const stagedBeforeConsume = draftGuardRef.current.getCurrent();
+    const targetTurnMeta =
+      stagedBeforeConsume?.targetTurn ??
+      selectedDraftTargetTurnRef.current ??
+      suggestionsTurnRef.current ??
+      targetTurnRef.current ??
+      null;
+
+    const lastUtteranceAnchor = [...allFinalTurnsRef.current]
       .reverse()
-      .find((u) => u.text.trim().length > 0);
-    const anchorKey = lastSpeakerTurn?.id ?? "start";
+      .find((t) => !t.turnKey.startsWith("user:") && t.text.trim().length > 0);
+    const fallbackAnchorKey =
+      targetTurnMeta?.turnKey ?? lastUtteranceAnchor?.turnKey ?? "start";
+
+    const answeredTurnKey =
+      stagedBeforeConsume?.targetTurn?.turnKey ??
+      selectedDraftTargetTurnRef.current?.turnKey ??
+      (lastUtteranceAnchor ? fallbackAnchorKey : null);
 
     const confirmedTurn = draftGuardRef.current.consumeForConfirmation(
-      anchorKey,
+      fallbackAnchorKey,
       formatClockTime(new Date()),
     );
     if (!confirmedTurn) return;
 
+    const currentView: SuggestionViewSnapshot = {
+      status: statusRef.current,
+      targetTurn: targetTurnRef.current,
+      suggestionsTurn: suggestionsTurnRef.current,
+      suggestions: suggestionsRef.current,
+      opportunityReason: opportunityReasonRef.current,
+      error: errorRef.current,
+      selectedResponse: selectedResponseRef.current,
+      selectedDraftTargetTurn: selectedDraftTargetTurnRef.current,
+    };
+
+    const confirmedOutcome = resolveConfirmedDraftView({
+      prev: currentView,
+      activeRequestTurnKey: activeRequestTurnKeyRef.current,
+      answeredTurnKey,
+    });
+
+    if (confirmedOutcome.shouldAbortActiveRequest) {
+      requestSeqRef.current += 1;
+      activeRequestTurnKeyRef.current = null;
+      abortControllerRef.current?.abort();
+    }
+
+    const candidateKeysToReplace = (
+      targetTurnMeta?.contributingTurnKeys?.length
+        ? targetTurnMeta.contributingTurnKeys
+        : answeredTurnKey
+          ? [answeredTurnKey]
+          : []
+    ).filter(
+      (key) =>
+        !key.startsWith("user:") &&
+        utteranceModesRef.current[key] === "reconstruct" &&
+        roleOverridesRef.current[key] !== "speaker",
+    );
+
+    let replacedRawTexts: string[] = [];
+    if (candidateKeysToReplace.length > 0) {
+      const replaceSet = new Set(candidateKeysToReplace);
+      replacedRawTexts = utterancesRef.current
+        .filter((u) => replaceSet.has(u.id))
+        .map((u) => u.text);
+
+      const nextReplacements: ReconstructedTurnReplacements = {
+        ...reconstructedTurnReplacementsRef.current,
+        [confirmedTurn.turnKey]: candidateKeysToReplace,
+      };
+      reconstructedTurnReplacementsRef.current = nextReplacements;
+      setReconstructedTurnReplacements(nextReplacements);
+
+      const nextReplacedKeys = new Set(replacedUtteranceKeysRef.current);
+      for (const k of candidateKeysToReplace) {
+        nextReplacedKeys.add(k);
+        summarizedTurnSignaturesRef.current.delete(k);
+      }
+      replacedUtteranceKeysRef.current = nextReplacedKeys;
+
+      assembledGroupsRef.current = assembledGroupsRef.current.filter(
+        (g) =>
+          !replaceSet.has(g.targetTurnKey) &&
+          !g.contributingTurnKeys.some((k) => replaceSet.has(k)),
+      );
+    }
+
+    // Confirmed user response closes the merge boundary for subsequent speech.
+    recentUnitRef.current = null;
+
     setUserTurns((prev) => [...prev, confirmedTurn]);
     setLastConfirmedResponse(confirmedTurn.text);
-    setSelectedResponse(null);
+    summarizedTurnSignaturesRef.current.set(
+      confirmedTurn.turnKey,
+      confirmedTurn.text,
+    );
+
+    selectedResponseRef.current = confirmedOutcome.nextView.selectedResponse;
+    selectedDraftTargetTurnRef.current =
+      confirmedOutcome.nextView.selectedDraftTargetTurn;
+    setSelectedResponse(confirmedOutcome.nextView.selectedResponse);
+    setSelectedDraftTargetTurn(
+      confirmedOutcome.nextView.selectedDraftTargetTurn,
+    );
+
+    if (confirmedOutcome.shouldClearAnsweredSuggestions) {
+      statusRef.current = confirmedOutcome.nextView.status;
+      suggestionsTurnRef.current = confirmedOutcome.nextView.suggestionsTurn;
+      suggestionsRef.current = confirmedOutcome.nextView.suggestions;
+      opportunityReasonRef.current =
+        candidateKeysToReplace.length > 0
+          ? "Confirmed intended message and updated conversation history."
+          : confirmedOutcome.nextView.opportunityReason;
+      errorRef.current = confirmedOutcome.nextView.error;
+      uncertaintyLevelRef.current = null;
+      uncertaintyReasonRef.current = null;
+      requiresClarificationRef.current = false;
+      clarificationPromptRef.current = null;
+
+      setStatus(confirmedOutcome.nextView.status);
+      setSuggestionsTurn(confirmedOutcome.nextView.suggestionsTurn);
+      setSuggestions(confirmedOutcome.nextView.suggestions);
+      setOpportunityReason(opportunityReasonRef.current);
+      setError(confirmedOutcome.nextView.error);
+      setUncertaintyLevel(null);
+      setUncertaintyReason(null);
+      setRequiresClarification(false);
+      setClarificationPrompt(null);
+    }
 
     const synced = syncContextSummaryWithTurn(
       contextSummaryRef.current,
       confirmedTurn,
+      replacedRawTexts.length > 0 ? { replacedRawTexts } : undefined,
     );
     if (synced !== contextSummaryRef.current) {
       contextSummaryRef.current = synced;
       setContextSummary(synced);
     }
-  }, [utterances]);
+  }, []);
 
   const rejectSuggestion = useCallback((candidateId: string) => {
     if (draftGuardRef.current.clearIfRejected(candidateId)) {
+      selectedResponseRef.current = null;
+      selectedDraftTargetTurnRef.current = null;
       setSelectedResponse(null);
+      setSelectedDraftTargetTurn(null);
     }
 
     const remaining = suggestionsRef.current.filter(
       (item) => item.id !== candidateId,
     );
+    suggestionsRef.current = remaining;
     setSuggestions(remaining);
-    if (remaining.length === 0) {
+    if (remaining.length === 0 && !requiresClarificationRef.current) {
+      suggestionsTurnRef.current = null;
+      statusRef.current = "no_opportunity";
+      const reason =
+        modeRef.current === "reconstruct"
+          ? "All candidate interpretations were dismissed. Click Reconstruct Now to generate fresh options."
+          : "All suggested options were dismissed. Click Suggest Replies Now to generate fresh options.";
+      opportunityReasonRef.current = reason;
+      setSuggestionsTurn(null);
       setStatus("no_opportunity");
-      setOpportunityReason(
-        "All suggested options were dismissed. Click Suggest Replies Now to generate fresh options.",
-      );
+      setOpportunityReason(reason);
     }
   }, []);
 
-  const generateNow = useCallback(() => {
-    const currentFinalTurns = allFinalTurnsRef.current;
-    const latestSpeakerTurn = [...currentFinalTurns]
-      .reverse()
-      .find((t) => t.role === "speaker");
+  const toggleUtteranceRole = useCallback(
+    (utteranceId: string) => {
+      const targetUtterance = utterancesRef.current.find(
+        (u) => u.id === utteranceId,
+      );
+      if (!targetUtterance) return;
 
-    if (!latestSpeakerTurn) {
+      const currentView: SuggestionViewSnapshot = {
+        status: statusRef.current,
+        targetTurn: targetTurnRef.current,
+        suggestionsTurn: suggestionsTurnRef.current,
+        suggestions: suggestionsRef.current,
+        opportunityReason: opportunityReasonRef.current,
+        error: errorRef.current,
+        selectedResponse: selectedResponseRef.current,
+        selectedDraftTargetTurn: selectedDraftTargetTurnRef.current,
+      };
+
+      const outcome = applySpeakerRoleOverride({
+        utterance: targetUtterance,
+        utterances: utterancesRef.current,
+        userTurns: userTurnsRef.current,
+        roleOverrides: roleOverridesRef.current,
+        utteranceModes: utteranceModesRef.current,
+        activeMode: modeRef.current,
+        replacedUtteranceKeys: replacedUtteranceKeysRef.current,
+        contextSummary: contextSummaryRef.current,
+        view: currentView,
+        activeRequestTurnKey: activeRequestTurnKeyRef.current,
+      });
+
+      roleOverridesRef.current = outcome.nextRoleOverrides;
+      setRoleOverrides(outcome.nextRoleOverrides);
+
+      const changedIndex = outcome.allTurns.findIndex(
+        (t) => t.turnKey === utteranceId,
+      );
+      if (changedIndex !== -1) {
+        for (const suffixTurn of outcome.allTurns.slice(changedIndex)) {
+          summarizedTurnSignaturesRef.current.delete(suffixTurn.turnKey);
+        }
+      } else {
+        summarizedTurnSignaturesRef.current.delete(utteranceId);
+      }
+
+      contextSummaryRef.current = outcome.nextContextSummary;
+      setContextSummary(outcome.nextContextSummary);
+
+      const brokenGroups = assembledGroupsRef.current.filter((g) =>
+        g.contributingTurnKeys.includes(utteranceId),
+      );
+      if (brokenGroups.length > 0) {
+        for (const grp of brokenGroups) {
+          for (const key of grp.contributingTurnKeys) {
+            summarizedTurnSignaturesRef.current.delete(key);
+          }
+        }
+        assembledGroupsRef.current = assembledGroupsRef.current.filter(
+          (g) => !g.contributingTurnKeys.includes(utteranceId),
+        );
+      }
+
+      if (recentUnitRef.current?.turns.some((t) => t.turnKey === utteranceId)) {
+        recentUnitRef.current = null;
+      }
+
+      const activeMode = modeRef.current;
+      const expectedEvalRole: ConversationRole =
+        activeMode === "reconstruct" ? "user" : "speaker";
+      const movedAwayFromEvaluatedRole = outcome.nextRole !== expectedEvalRole;
+
+      let removedFromPendingBuffer = false;
+      if (
+        movedAwayFromEvaluatedRole &&
+        pendingBufferRef.current?.turns.some((t) => t.turnKey === utteranceId)
+      ) {
+        removedFromPendingBuffer = true;
+        clearBufferTimer();
+        const remainingBuffered = pendingBufferRef.current.turns.filter(
+          (t) => t.turnKey !== utteranceId,
+        );
+        if (remainingBuffered.length === 0) {
+          pendingBufferRef.current = null;
+        } else {
+          const assembledRemainingText = assembleContinuationTexts(
+            remainingBuffered.map((t) => t.text),
+          );
+          if (!isUtteranceIncompleteForEvaluation(assembledRemainingText)) {
+            pendingBufferRef.current = null;
+            evaluateAssembledTurns(remainingBuffered);
+          } else {
+            const nowMs = Date.now();
+            const updatedBuffer: ContinuationBuffer = {
+              turns: remainingBuffered,
+              startedAtMs: pendingBufferRef.current.startedAtMs,
+              lastUpdatedAtMs: nowMs,
+            };
+            const waitMs = computeContinuationWaitMs(updatedBuffer, nowMs, {
+              hasActivePartial: partialTranscriptRef.current.trim().length > 0,
+            });
+            scheduleBufferFlush(updatedBuffer, waitMs);
+          }
+        }
+      }
+
+      const stagedGuardTarget =
+        draftGuardRef.current.getCurrent()?.targetTurn ?? null;
+      if (
+        outcome.shouldClearStagedDraft ||
+        (movedAwayFromEvaluatedRole &&
+          targetTurnReferencesUtterance(stagedGuardTarget, utteranceId))
+      ) {
+        draftGuardRef.current.clear();
+        selectedResponseRef.current = null;
+        selectedDraftTargetTurnRef.current = null;
+        setSelectedResponse(null);
+        setSelectedDraftTargetTurn(null);
+      }
+
+      const pendingKeySet = new Set(
+        (pendingBufferRef.current?.turns ?? []).map((t) => t.turnKey),
+      );
+      const nonBufferedTurns = outcome.allTurns.filter(
+        (t) => !pendingKeySet.has(t.turnKey),
+      );
+      const evalTurns = buildEvaluationTurns(
+        nonBufferedTurns,
+        assembledGroupsRef.current,
+      );
+
+      if (outcome.shouldCancelActiveRequest) {
+        requestSeqRef.current += 1;
+        activeRequestTurnKeyRef.current = null;
+        abortControllerRef.current?.abort();
+        statusRef.current = outcome.nextView.status;
+        targetTurnRef.current = outcome.nextView.targetTurn;
+        suggestionsTurnRef.current = outcome.nextView.suggestionsTurn;
+        suggestionsRef.current = outcome.nextView.suggestions;
+        opportunityReasonRef.current = outcome.nextView.opportunityReason;
+        errorRef.current = outcome.nextView.error;
+        uncertaintyLevelRef.current = null;
+        uncertaintyReasonRef.current = null;
+        requiresClarificationRef.current = false;
+        clarificationPromptRef.current = null;
+        setStatus(outcome.nextView.status);
+        setTargetTurn(outcome.nextView.targetTurn);
+        setSuggestionsTurn(outcome.nextView.suggestionsTurn);
+        setSuggestions(outcome.nextView.suggestions);
+        setOpportunityReason(outcome.nextView.opportunityReason);
+        setError(outcome.nextView.error);
+        setUncertaintyLevel(null);
+        setUncertaintyReason(null);
+        setRequiresClarification(false);
+        setClarificationPrompt(null);
+
+        if (brokenGroups.length > 0 && evalTurns.length > 0) {
+          const brokenDecision = reassessAfterRoleChange(
+            evalTurns,
+            utteranceId,
+            activeMode,
+          );
+          if (brokenDecision.action === "evaluate") {
+            const groupTurns = [brokenDecision.targetTurn];
+            const targetMeta = buildTargetTurnFromGroup(
+              groupTurns,
+              utterancesRef.current,
+            );
+            const historyForRequest = buildHistoryForSuggestionRequest(
+              evalTurns,
+              summarizedTurnSignaturesRef.current,
+              { hasContextSummary: Boolean(outcome.nextContextSummary) },
+            );
+            void requestSuggestions(
+              historyForRequest,
+              brokenDecision.targetTurn,
+              false,
+              targetMeta,
+              activeMode,
+            );
+          }
+        }
+        return;
+      }
+
+      if (removedFromPendingBuffer) {
+        return;
+      }
+
+      const decision = reassessAfterRoleChange(
+        evalTurns,
+        utteranceId,
+        activeMode,
+      );
+
+      if (movedAwayFromEvaluatedRole) {
+        const activeTargetKey =
+          activeRequestTurnKeyRef.current ??
+          suggestionsTurnRef.current?.turnKey ??
+          null;
+        if (
+          decision.action === "no_opportunity" &&
+          activeTargetKey === decision.targetTurn.turnKey
+        ) {
+          requestSeqRef.current += 1;
+          activeRequestTurnKeyRef.current = null;
+          abortControllerRef.current?.abort();
+          const targetObj = createSuggestionTargetTurn(
+            decision.targetTurn,
+            utterancesRef.current,
+          );
+          errorRef.current = null;
+          targetTurnRef.current = targetObj;
+          suggestionsTurnRef.current = null;
+          suggestionsRef.current = [];
+          opportunityReasonRef.current = decision.reason;
+          statusRef.current = "no_opportunity";
+          uncertaintyLevelRef.current = null;
+          uncertaintyReasonRef.current = null;
+          requiresClarificationRef.current = false;
+          clarificationPromptRef.current = null;
+          setError(null);
+          setTargetTurn(targetObj);
+          setSuggestionsTurn(null);
+          setSuggestions([]);
+          setOpportunityReason(decision.reason);
+          setStatus("no_opportunity");
+          setUncertaintyLevel(null);
+          setUncertaintyReason(null);
+          setRequiresClarification(false);
+          setClarificationPrompt(null);
+        }
+        return;
+      }
+
+      if (decision.action === "evaluate") {
+        const alreadyReadyForTarget =
+          statusRef.current === "ready" &&
+          suggestionsTurnRef.current?.turnKey === decision.targetTurn.turnKey &&
+          (suggestionsRef.current.length > 0 || requiresClarificationRef.current);
+        const alreadyEvaluatingTarget =
+          statusRef.current === "evaluating" &&
+          activeRequestTurnKeyRef.current === decision.targetTurn.turnKey;
+
+        if (!alreadyReadyForTarget && !alreadyEvaluatingTarget) {
+          const matchingGroup = assembledGroupsRef.current.find(
+            (g) => g.targetTurnKey === decision.targetTurn.turnKey,
+          );
+          const groupTurns = matchingGroup
+            ? matchingGroup.contributingTurnKeys
+                .map((k) => nonBufferedTurns.find((t) => t.turnKey === k))
+                .filter((t): t is ConversationTurn => Boolean(t))
+            : [decision.targetTurn];
+          const targetMeta = buildTargetTurnFromGroup(
+            groupTurns.length > 0 ? groupTurns : [decision.targetTurn],
+            utterancesRef.current,
+          );
+          const historyForRequest = buildHistoryForSuggestionRequest(
+            evalTurns,
+            summarizedTurnSignaturesRef.current,
+            { hasContextSummary: Boolean(outcome.nextContextSummary) },
+          );
+          void requestSuggestions(
+            historyForRequest,
+            decision.targetTurn,
+            false,
+            targetMeta,
+            activeMode,
+          );
+        }
+      } else if (decision.action === "no_opportunity") {
+        requestSeqRef.current += 1;
+        activeRequestTurnKeyRef.current = null;
+        abortControllerRef.current?.abort();
+        const targetObj = createSuggestionTargetTurn(
+          decision.targetTurn,
+          utterancesRef.current,
+        );
+        errorRef.current = null;
+        targetTurnRef.current = targetObj;
+        suggestionsTurnRef.current = null;
+        suggestionsRef.current = [];
+        opportunityReasonRef.current = decision.reason;
+        statusRef.current = "no_opportunity";
+        uncertaintyLevelRef.current = null;
+        uncertaintyReasonRef.current = null;
+        requiresClarificationRef.current = false;
+        clarificationPromptRef.current = null;
+        setError(null);
+        setTargetTurn(targetObj);
+        setSuggestionsTurn(null);
+        setSuggestions([]);
+        setOpportunityReason(decision.reason);
+        setStatus("no_opportunity");
+        setUncertaintyLevel(null);
+        setUncertaintyReason(null);
+        setRequiresClarification(false);
+        setClarificationPrompt(null);
+      }
+    },
+    [
+      clearBufferTimer,
+      evaluateAssembledTurns,
+      requestSuggestions,
+      scheduleBufferFlush,
+    ],
+  );
+
+  const generateNow = useCallback(() => {
+    clearBufferTimer();
+    const activeMode = modeRef.current;
+    const buffered = pendingBufferRef.current;
+    pendingBufferRef.current = null;
+
+    if (buffered && buffered.turns.length > 0) {
+      const contributingKeys = buffered.turns.map((t) => t.turnKey);
+      const tailTurn = buffered.turns[buffered.turns.length - 1];
+      if (buffered.turns.length > 1) {
+        const keySet = new Set(contributingKeys);
+        assembledGroupsRef.current = [
+          ...assembledGroupsRef.current.filter(
+            (g) =>
+              !g.contributingTurnKeys.some((k) => keySet.has(k)) &&
+              !keySet.has(g.targetTurnKey),
+          ),
+          {
+            targetTurnKey: tailTurn.turnKey,
+            contributingTurnKeys: contributingKeys,
+            role: tailTurn.role,
+          },
+        ];
+        for (const key of contributingKeys) {
+          summarizedTurnSignaturesRef.current.delete(key);
+        }
+      }
+      const targetRole: ConversationRole =
+        activeMode === "reconstruct" ? "user" : "speaker";
+      if (tailTurn.role === targetRole && !tailTurn.turnKey.startsWith("user:")) {
+        recentUnitRef.current = {
+          turns: buffered.turns,
+          arrivedAtMs: Date.now(),
+        };
+      }
+    }
+
+    const evaluationTurns = buildEvaluationTurns(
+      allFinalTurnsRef.current,
+      assembledGroupsRef.current,
+    );
+    const targetRole: ConversationRole =
+      activeMode === "reconstruct" ? "user" : "speaker";
+    const latestTargetTurn = [...evaluationTurns]
+      .reverse()
+      .find((t) => t.role === targetRole && !t.turnKey.startsWith("user:"));
+
+    if (!latestTargetTurn) {
       return;
     }
 
+    const matchingGroup = assembledGroupsRef.current.find(
+      (g) => g.targetTurnKey === latestTargetTurn.turnKey,
+    );
+    const groupTurns = matchingGroup
+      ? matchingGroup.contributingTurnKeys
+          .map((k) => allFinalTurnsRef.current.find((t) => t.turnKey === k))
+          .filter((t): t is ConversationTurn => Boolean(t))
+      : [latestTargetTurn];
+    const targetMeta = buildTargetTurnFromGroup(
+      groupTurns.length > 0 ? groupTurns : [latestTargetTurn],
+      utterancesRef.current,
+    );
+
+    const targetIndex = evaluationTurns.findIndex(
+      (t) => t.turnKey === latestTargetTurn.turnKey,
+    );
+    const effectiveTurns =
+      targetIndex !== -1
+        ? evaluationTurns.slice(0, targetIndex + 1)
+        : evaluationTurns;
+
     const historyForRequest = buildHistoryForSuggestionRequest(
-      currentFinalTurns,
+      effectiveTurns,
       summarizedTurnSignaturesRef.current,
       { hasContextSummary: Boolean(contextSummaryRef.current) },
     );
-    void requestSuggestions(historyForRequest, latestSpeakerTurn, true);
-  }, [requestSuggestions]);
+    void requestSuggestions(
+      historyForRequest,
+      latestTargetTurn,
+      true,
+      targetMeta,
+      activeMode,
+    );
+  }, [clearBufferTimer, requestSuggestions]);
+
+  const setMode = useCallback(
+    (nextMode: SuggestionMode) => {
+      if (nextMode === modeRef.current) return;
+      flushPendingBuffer();
+      recentUnitRef.current = null;
+      modeRef.current = nextMode;
+      setModeState(nextMode);
+    },
+    [flushPendingBuffer],
+  );
 
   const clearSelectedResponse = useCallback(() => {
     draftGuardRef.current.clear();
     setSelectedResponse(null);
+    setSelectedDraftTargetTurn(null);
   }, []);
 
   const dismissConfirmedNotice = useCallback(() => {
@@ -704,49 +2293,107 @@ export function useResponseSuggestions({
   const dismissError = useCallback(() => {
     setError(null);
     if (status === "error") {
-      setStatus(suggestionsRef.current.length > 0 ? "ready" : "idle");
+      setStatus(
+        suggestionsRef.current.length > 0 || requiresClarificationRef.current
+          ? "ready"
+          : "idle",
+      );
     }
   }, [status]);
 
   const resetSuggestions = useCallback(() => {
+    clearBufferTimer();
+    pendingBufferRef.current = null;
+    assembledGroupsRef.current = [];
+    recentUnitRef.current = null;
     requestSeqRef.current += 1;
+    activeRequestTurnKeyRef.current = null;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     processedSignaturesRef.current.clear();
     summarizedTurnSignaturesRef.current.clear();
     draftGuardRef.current.reset();
     contextSummaryRef.current = null;
+    roleOverridesRef.current = {};
+    utteranceModesRef.current = {};
+    reconstructedTurnReplacementsRef.current = {};
+    replacedUtteranceKeysRef.current = new Set();
+    statusRef.current = "idle";
+    targetTurnRef.current = null;
+    suggestionsTurnRef.current = null;
+    suggestionsRef.current = [];
+    opportunityReasonRef.current = null;
+    errorRef.current = null;
+    selectedResponseRef.current = null;
+    selectedDraftTargetTurnRef.current = null;
+    uncertaintyLevelRef.current = null;
+    uncertaintyReasonRef.current = null;
+    requiresClarificationRef.current = false;
+    clarificationPromptRef.current = null;
     setUserTurns([]);
+    setRoleOverrides({});
+    setUtteranceModes({});
+    setReconstructedTurnReplacements({});
+    setTargetTurn(null);
+    setSuggestionsTurn(null);
     setSuggestions([]);
     setContextSummary(null);
     setOpportunityReason(null);
     setSelectedResponse(null);
+    setSelectedDraftTargetTurn(null);
     setLastConfirmedResponse(null);
     setStabilizedEarlySignal("none");
     setError(null);
+    setUncertaintyLevel(null);
+    setUncertaintyReason(null);
+    setRequiresClarification(false);
+    setClarificationPrompt(null);
     setStatus("idle");
-  }, []);
+  }, [clearBufferTimer]);
 
   useEffect(() => {
     return () => {
+      clearBufferTimer();
       abortControllerRef.current?.abort();
     };
-  }, []);
+  }, [clearBufferTimer]);
+
+  const hasPartnerSpeech = allFinalTurns.some((turn) =>
+    mode === "reconstruct"
+      ? turn.role === "user" &&
+        !turn.turnKey.startsWith("user:") &&
+        turn.text.trim().length > 0
+      : turn.role === "speaker" && turn.text.trim().length > 0,
+  );
 
   return {
+    mode,
+    setMode,
+    utteranceModes,
+    replacedUtteranceKeys,
     liveContext,
     confirmedRepliesCount: userTurns.length,
+    roleOverrides,
+    hasPartnerSpeech,
     status,
+    targetTurn,
+    suggestionsTurn,
     contextSummary,
     opportunityReason,
     suggestions,
+    uncertaintyLevel,
+    uncertaintyReason,
+    requiresClarification,
+    clarificationPrompt,
     selectedResponse,
+    selectedDraftTargetTurn,
     lastConfirmedResponse,
     error,
     selectSuggestion,
     saveEditedSuggestion,
     confirmSelectedResponse,
     rejectSuggestion,
+    toggleUtteranceRole,
     generateNow,
     clearSelectedResponse,
     dismissConfirmedNotice,

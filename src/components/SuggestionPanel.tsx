@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Copy,
+  HelpCircle,
   Pencil,
   RefreshCw,
   X,
@@ -11,19 +12,30 @@ import {
 import type {
   ConversationContextSummary,
   LiveConversationContext,
+  ReconstructionUncertaintyLevel,
   SuggestedResponse,
   SuggestionError,
+  SuggestionMode,
   SuggestionStatus,
+  SuggestionTargetTurn,
 } from "../types/suggestions";
 
 interface SuggestionPanelProps {
+  mode?: SuggestionMode;
   liveContext: LiveConversationContext;
   confirmedRepliesCount: number;
   status: SuggestionStatus;
+  targetTurn?: SuggestionTargetTurn | null;
+  suggestionsTurn?: SuggestionTargetTurn | null;
   contextSummary: ConversationContextSummary | null;
   opportunityReason: string | null;
   suggestions: SuggestedResponse[];
+  uncertaintyLevel?: ReconstructionUncertaintyLevel | null;
+  uncertaintyReason?: string | null;
+  requiresClarification?: boolean;
+  clarificationPrompt?: string | null;
   selectedResponse: string | null;
+  selectedDraftTargetTurn?: SuggestionTargetTurn | null;
   lastConfirmedResponse: string | null;
   error: SuggestionError | null;
   hasFinalizedSpeech: boolean;
@@ -39,7 +51,18 @@ interface SuggestionPanelProps {
 
 function formatEarlySignal(
   signal: LiveConversationContext["earlySignal"],
+  mode: SuggestionMode,
 ): string | null {
+  if (mode === "reconstruct") {
+    switch (signal) {
+      case "developing_question":
+      case "developing_request":
+      case "developing_statement":
+        return "Live partial: capturing user speech";
+      default:
+        return null;
+    }
+  }
   switch (signal) {
     case "developing_question":
       return "Live partial: question forming";
@@ -52,14 +75,42 @@ function formatEarlySignal(
   }
 }
 
+function formatTurnLabel(turn: SuggestionTargetTurn): string {
+  let num = "Turn";
+  if (
+    turn.startTurnNumber !== undefined &&
+    turn.turnNumber !== undefined &&
+    turn.startTurnNumber < turn.turnNumber
+  ) {
+    num = `Turn ${String(turn.startTurnNumber).padStart(2, "0")}–${String(turn.turnNumber).padStart(2, "0")}`;
+  } else if (turn.turnNumber !== undefined) {
+    num = `Turn ${String(turn.turnNumber).padStart(2, "0")}`;
+  }
+  return `${num} · ${turn.timestamp}`;
+}
+
+function formatTurnSnippet(text: string, maxLen = 110): string {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 export function SuggestionPanel({
+  mode = "reconstruct",
   liveContext,
   confirmedRepliesCount,
   status,
+  targetTurn = null,
+  suggestionsTurn = null,
   contextSummary,
   opportunityReason,
   suggestions,
+  uncertaintyLevel = null,
+  uncertaintyReason = null,
+  requiresClarification = false,
+  clarificationPrompt = null,
   selectedResponse,
+  selectedDraftTargetTurn = null,
   lastConfirmedResponse,
   error,
   hasFinalizedSpeech,
@@ -76,8 +127,23 @@ export function SuggestionPanel({
   const [draftText, setDraftText] = useState("");
   const [copied, setCopied] = useState(false);
 
+  const isReconstructMode = mode === "reconstruct";
+  const activeSuggestionTargetKey =
+    suggestionsTurn?.turnKey ?? targetTurn?.turnKey ?? null;
+
+  useEffect(() => {
+    if (
+      editingId !== null &&
+      (status !== "ready" ||
+        !suggestions.some((candidate) => candidate.id === editingId))
+    ) {
+      setEditingId(null);
+      setDraftText("");
+    }
+  }, [editingId, status, suggestions, activeSuggestionTargetKey]);
+
   const earlySignalLabel = liveContext.hasActivePartial
-    ? formatEarlySignal(liveContext.earlySignal)
+    ? formatEarlySignal(liveContext.earlySignal, mode)
     : null;
 
   const beginEdit = (candidate: SuggestedResponse) => {
@@ -108,8 +174,19 @@ export function SuggestionPanel({
     }
   };
 
-  const statusText =
-    status === "evaluating"
+  const statusText = isReconstructMode
+    ? status === "evaluating"
+      ? "Reconstructing message"
+      : status === "ready"
+        ? requiresClarification && suggestions.length === 0
+          ? "Clarification needed"
+          : `${suggestions.length} ${suggestions.length === 1 ? "reconstruction" : "interpretations"}`
+        : status === "no_opportunity"
+          ? "No speech to reconstruct"
+          : status === "error"
+            ? "Reconstruction error"
+            : "Waiting for user speech"
+    : status === "evaluating"
       ? "Evaluating context"
       : status === "ready"
         ? `${suggestions.length} ranked ${suggestions.length === 1 ? "option" : "options"}`
@@ -120,6 +197,9 @@ export function SuggestionPanel({
             : "Waiting for conversation";
 
   const rollingTurnCount = liveContext.turns.length;
+  const activeTarget = suggestionsTurn ?? targetTurn;
+  const hasReconstructionOutput =
+    suggestions.length > 0 || (requiresClarification && Boolean(clarificationPrompt));
 
   return (
     <section
@@ -132,7 +212,9 @@ export function SuggestionPanel({
             id="suggested-responses-heading"
             className="text-lg font-semibold text-slate-900 tracking-tight"
           >
-            Context-Aware Response Suggestions
+            {isReconstructMode
+              ? "Message Reconstruction"
+              : "Context-Aware Response Suggestions"}
           </h2>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-600 mt-0.5">
             <span>{statusText}</span>
@@ -150,7 +232,13 @@ export function SuggestionPanel({
                 <span aria-hidden="true">·</span>
                 <span className="font-mono-tabular">
                   {confirmedRepliesCount} confirmed{" "}
-                  {confirmedRepliesCount === 1 ? "reply" : "replies"}
+                  {isReconstructMode
+                    ? confirmedRepliesCount === 1
+                      ? "message"
+                      : "messages"
+                    : confirmedRepliesCount === 1
+                      ? "reply"
+                      : "replies"}
                 </span>
               </>
             )}
@@ -181,7 +269,9 @@ export function SuggestionPanel({
             className={`w-4 h-4 shrink-0 ${status === "evaluating" ? "animate-spin motion-reduce:animate-none" : ""}`}
             aria-hidden="true"
           />
-          <span>Suggest Replies Now</span>
+          <span>
+            {isReconstructMode ? "Reconstruct Now" : "Suggest Replies Now"}
+          </span>
         </button>
       </div>
 
@@ -212,6 +302,7 @@ export function SuggestionPanel({
           </div>
         )}
 
+      {/* Layer 3: Confirmed Message Draft Staging */}
       {selectedResponse && (
         <div
           aria-live="polite"
@@ -219,8 +310,17 @@ export function SuggestionPanel({
         >
           <div className="min-w-0">
             <p className="text-xs font-semibold text-blue-900">
-              Selected Draft (Not yet added to conversation history)
+              {isReconstructMode
+                ? "Confirmed Message Draft (Not yet confirmed)"
+                : "Selected Draft (Not yet added to conversation history)"}
             </p>
+            {selectedDraftTargetTurn && (
+              <p className="text-xs text-blue-800 mt-0.5 truncate">
+                {isReconstructMode ? "Reconstructing" : "Replying to"}{" "}
+                {formatTurnLabel(selectedDraftTargetTurn)}: “
+                {formatTurnSnippet(selectedDraftTargetTurn.text, 90)}”
+              </p>
+            )}
             <p className="text-lg font-medium text-slate-900 mt-1 break-words">
               {selectedResponse}
             </p>
@@ -232,7 +332,11 @@ export function SuggestionPanel({
               className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-              <span>Confirm I Said This</span>
+              <span>
+                {isReconstructMode
+                  ? "Confirm Intended Message"
+                  : "Confirm I Said This"}
+              </span>
             </button>
             <button
               type="button"
@@ -269,7 +373,9 @@ export function SuggestionPanel({
               aria-hidden="true"
             />
             <p className="text-sm text-emerald-950 truncate">
-              Added confirmed reply to conversation history:{" "}
+              {isReconstructMode
+                ? "Confirmed message added to conversation history:"
+                : "Added confirmed reply to conversation history:"}{" "}
               <span className="font-medium">“{lastConfirmedResponse}”</span>
             </p>
           </div>
@@ -296,7 +402,9 @@ export function SuggestionPanel({
             />
             <div className="min-w-0">
               <p className="text-sm font-semibold text-red-900">
-                Suggestion engine unavailable
+                {isReconstructMode
+                  ? "Reconstruction engine unavailable"
+                  : "Suggestion engine unavailable"}
               </p>
               <p className="text-sm text-red-800 mt-0.5 leading-relaxed">
                 {error.message}
@@ -315,115 +423,247 @@ export function SuggestionPanel({
       )}
 
       {status === "evaluating" ? (
-        <div className="divide-y divide-slate-200" aria-busy="true">
-          {[1, 2, 3].map((row) => (
-            <div key={row} className="py-4 first:pt-2 last:pb-0 space-y-2.5">
-              <div className="h-3.5 w-36 bg-slate-200 rounded animate-pulse motion-reduce:animate-none" />
-              <div className="h-5 w-4/5 bg-slate-100 rounded animate-pulse motion-reduce:animate-none" />
+        <div className="space-y-3" aria-busy="true">
+          {targetTurn && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-3">
+              <p className="text-xs font-semibold text-slate-600">
+                {isReconstructMode ? "Recognized speech (verbatim ASR)" : "Evaluating"}{" "}
+                <span className="font-mono-tabular text-slate-700 ml-1">
+                  {formatTurnLabel(targetTurn)}
+                </span>
+              </p>
+              <p className="text-base text-slate-900 mt-1">
+                “{formatTurnSnippet(targetTurn.text, 160)}”
+              </p>
             </div>
-          ))}
+          )}
+          <div className="divide-y divide-slate-200">
+            {(isReconstructMode ? [1, 2] : [1, 2, 3]).map((row) => (
+              <div key={row} className="py-4 first:pt-2 last:pb-0 space-y-2.5">
+                <div className="h-3.5 w-36 bg-slate-200 rounded animate-pulse motion-reduce:animate-none" />
+                <div className="h-5 w-4/5 bg-slate-100 rounded animate-pulse motion-reduce:animate-none" />
+              </div>
+            ))}
+          </div>
         </div>
-      ) : suggestions.length > 0 ? (
-        <ol className="divide-y divide-slate-200">
-          {suggestions.map((candidate) => {
-            const isEditing = editingId === candidate.id;
-
-            return (
-              <li key={candidate.id} className="py-4 first:pt-1 last:pb-1">
-                <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
-                  <span className="font-mono-tabular font-semibold text-slate-700">
-                    Option {String(candidate.rank).padStart(2, "0")}
+      ) : hasReconstructionOutput ? (
+        <div className="space-y-4">
+          {/* Layer 1: Recognized speech */}
+          {activeTarget && (
+            <div
+              className={
+                isReconstructMode
+                  ? "bg-slate-50 border border-slate-200 rounded-lg px-4 py-3"
+                  : ""
+              }
+            >
+              {isReconstructMode ? (
+                <>
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-700">
+                      Recognized speech (verbatim ASR)
+                    </span>
+                    <span className="font-mono-tabular">
+                      {formatTurnLabel(activeTarget)}
+                    </span>
+                  </div>
+                  <p className="text-base text-slate-900 mt-1 break-words">
+                    “{formatTurnSnippet(activeTarget.text, 180)}”
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs font-medium text-slate-600">
+                  Suggestions for{" "}
+                  <span className="font-mono-tabular text-slate-800">
+                    {formatTurnLabel(activeTarget)}
                   </span>
-                  {candidate.intentLabel && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{candidate.intentLabel}</span>
-                    </>
+                  : “{formatTurnSnippet(activeTarget.text)}”
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Layer 2: Possible intended message / Uncertainty & Clarification */}
+          {isReconstructMode &&
+            (uncertaintyLevel === "uncertain" || requiresClarification) && (
+              <div
+                aria-live="polite"
+                className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 flex items-start gap-3"
+              >
+                <HelpCircle
+                  className="w-5 h-5 text-amber-700 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 space-y-1">
+                  <p className="text-xs font-semibold text-amber-900">
+                    {requiresClarification
+                      ? "Needs clarification — please confirm or repeat before using"
+                      : "Uncertain recognition — review interpretations carefully"}
+                  </p>
+                  {uncertaintyReason && (
+                    <p className="text-sm text-amber-900 leading-relaxed">
+                      {uncertaintyReason}
+                    </p>
+                  )}
+                  {requiresClarification && clarificationPrompt && (
+                    <p className="text-base font-medium text-slate-900 pt-0.5">
+                      {clarificationPrompt}
+                    </p>
+                  )}
+                  {requiresClarification && suggestions.length === 0 && (
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={onGenerateNow}
+                        disabled={!hasFinalizedSpeech}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-10 px-3.5 py-2 rounded-lg text-xs font-semibold text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Try Reconstruction Again</span>
+                      </button>
+                    </div>
                   )}
                 </div>
+              </div>
+            )}
 
-                {isEditing ? (
-                  <div className="space-y-3">
-                    <label
-                      htmlFor={`edit-suggestion-${candidate.id}`}
-                      className="sr-only"
-                    >
-                      Edit suggested response
-                    </label>
-                    <textarea
-                      id={`edit-suggestion-${candidate.id}`}
-                      value={draftText}
-                      onChange={(e) => setDraftText(e.target.value)}
-                      rows={2}
-                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:outline-2 focus:outline-blue-700"
-                    />
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => commitEdit(candidate.id)}
-                        disabled={!draftText.trim()}
-                        className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Check className="w-4 h-4" aria-hidden="true" />
-                        <span>Stage Edited Draft</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={cancelEdit}
-                        className="inline-flex items-center justify-center min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-                    <p className="text-lg leading-relaxed text-slate-900 break-words">
-                      {candidate.text}
-                    </p>
+          {suggestions.length > 0 && (
+            <div className="space-y-2">
+              {isReconstructMode && (
+                <p className="text-xs font-semibold text-slate-600">
+                  Possible intended message
+                </p>
+              )}
+              <ol className="divide-y divide-slate-200">
+                {suggestions.map((candidate) => {
+                  const isEditing = editingId === candidate.id;
+                  const labelText = isReconstructMode
+                    ? candidate.candidateKind === "alternative"
+                      ? "Alternative interpretation"
+                      : "Suggested reconstruction"
+                    : `Option ${String(candidate.rank).padStart(2, "0")}`;
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onSelect(candidate)}
-                        className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Check className="w-4 h-4" aria-hidden="true" />
-                        <span>Select</span>
-                      </button>
+                  return (
+                    <li key={candidate.id} className="py-4 first:pt-1 last:pb-1">
+                      <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
+                        <span
+                          className={`font-semibold ${
+                            isReconstructMode &&
+                            candidate.candidateKind !== "alternative"
+                              ? "text-blue-800"
+                              : "text-slate-700"
+                          } ${!isReconstructMode ? "font-mono-tabular" : ""}`}
+                        >
+                          {labelText}
+                        </span>
+                        {!isReconstructMode && candidate.intentLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{candidate.intentLabel}</span>
+                          </>
+                        )}
+                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() => beginEdit(candidate)}
-                        className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:text-slate-900 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Pencil className="w-4 h-4" aria-hidden="true" />
-                        <span>Edit</span>
-                      </button>
+                      {isEditing ? (
+                        <div className="space-y-3">
+                          <label
+                            htmlFor={`edit-suggestion-${candidate.id}`}
+                            className="sr-only"
+                          >
+                            {isReconstructMode
+                              ? "Edit reconstructed message"
+                              : "Edit suggested response"}
+                          </label>
+                          <textarea
+                            id={`edit-suggestion-${candidate.id}`}
+                            value={draftText}
+                            onChange={(e) => setDraftText(e.target.value)}
+                            rows={2}
+                            className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:outline-2 focus:outline-blue-700"
+                          />
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => commitEdit(candidate.id)}
+                              disabled={!draftText.trim()}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" aria-hidden="true" />
+                              <span>Stage Edited Draft</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelEdit}
+                              className="inline-flex items-center justify-center min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                          <p className="text-lg leading-relaxed text-slate-900 break-words">
+                            {candidate.text}
+                          </p>
 
-                      <button
-                        type="button"
-                        onClick={() => onReject(candidate.id)}
-                        aria-label={`Reject option ${candidate.rank}`}
-                        className="inline-flex items-center justify-center gap-1.5 min-h-11 px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <X className="w-4 h-4" aria-hidden="true" />
-                        <span>Reject</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ol>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onSelect(candidate)}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" aria-hidden="true" />
+                              <span>Select</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => beginEdit(candidate)}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:text-slate-900 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Pencil className="w-4 h-4" aria-hidden="true" />
+                              <span>Edit</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onReject(candidate.id)}
+                              aria-label={`Reject option ${candidate.rank}`}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-11 px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <X className="w-4 h-4" aria-hidden="true" />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
+        </div>
       ) : (
-        <div className="py-4">
+        <div className="py-4 space-y-1.5">
+          {status === "no_opportunity" && targetTurn && (
+            <p className="text-xs font-medium text-slate-500">
+              {isReconstructMode ? "Recognized speech" : "Evaluated"}{" "}
+              <span className="font-mono-tabular text-slate-700">
+                {formatTurnLabel(targetTurn)}
+              </span>
+              : “{formatTurnSnippet(targetTurn.text)}”
+            </p>
+          )}
           <p className="text-base text-slate-600 leading-relaxed">
             {status === "no_opportunity"
               ? opportunityReason ||
-                "No response opportunity detected for the latest turn. Suggestions appear automatically when the speaker asks a question, makes a proposal, or invites a reply."
-              : "Start listening to capture spoken English. Once a finalized turn creates a response opportunity, three diverse sentence options will appear here for you to select, edit, confirm, or reject."}
+                (isReconstructMode
+                  ? "No intended message reconstruction was produced for the latest utterance."
+                  : "No response opportunity detected for the latest turn. Suggestions appear automatically when the speaker asks a question, makes a proposal, or invites a reply.")
+              : isReconstructMode
+                ? "Start listening to speak. Finalized speech recognition turns will be reconstructed here so you can review, edit, and confirm your intended message."
+                : "Start listening to capture spoken English. Once a finalized turn creates a response opportunity, three diverse sentence options will appear here for you to select, edit, confirm, or reject."}
           </p>
         </div>
       )}

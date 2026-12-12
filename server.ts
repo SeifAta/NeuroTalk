@@ -11,8 +11,13 @@ import { SERVER_BOOT_ID, SERVER_STARTED_AT } from "./server/versionInfo.ts";
 import type {
   ConversationContextSummary,
   ConversationTurn,
+  SuggestionMode,
   SuggestionRequestPayload,
 } from "./src/types/suggestions.ts";
+import type {
+  UtteranceAcousticMetadata,
+  UtteranceWordTiming,
+} from "./src/types/transcription.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -260,6 +265,154 @@ function validateContextSummaryStrict(
   };
 }
 
+function validateAcousticMetadataStrict(
+  raw: unknown,
+  label: string,
+): ValidationResult<UtteranceAcousticMetadata | undefined> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: `${label}.acousticMetadata must be a JSON object when provided.`,
+    };
+  }
+
+  const meta = raw as Record<string, unknown>;
+  if (
+    typeof meta.wordCount !== "number" ||
+    !Number.isFinite(meta.wordCount) ||
+    meta.wordCount < 0 ||
+    meta.wordCount > 500
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PAYLOAD",
+      error: `${label}.acousticMetadata.wordCount must be a finite number between 0 and 500.`,
+    };
+  }
+
+  const checkRange = (
+    val: unknown,
+    field: string,
+    min: number,
+    max: number,
+  ): ValidationResult<number | undefined> => {
+    if (val === undefined) return { ok: true, value: undefined };
+    if (typeof val !== "number" || !Number.isFinite(val) || val < min || val > max) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: `${label}.acousticMetadata.${field} must be between ${min} and ${max}.`,
+      };
+    }
+    return { ok: true, value: val };
+  };
+
+  const durationRes = checkRange(meta.durationMs, "durationMs", 0, 300000);
+  if (!durationRes.ok) return durationRes;
+  const avgRes = checkRange(meta.avgWordConfidence, "avgWordConfidence", 0, 1);
+  if (!avgRes.ok) return avgRes;
+  const minRes = checkRange(meta.minWordConfidence, "minWordConfidence", 0, 1);
+  if (!minRes.ok) return minRes;
+  const eotRes = checkRange(meta.endOfTurnConfidence, "endOfTurnConfidence", 0, 1);
+  if (!eotRes.ok) return eotRes;
+
+  let lowConfidenceWords: string[] | undefined;
+  if (meta.lowConfidenceWords !== undefined) {
+    if (!Array.isArray(meta.lowConfidenceWords) || meta.lowConfidenceWords.length > 16) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: `${label}.acousticMetadata.lowConfidenceWords must be an array of at most 16 strings.`,
+      };
+    }
+    lowConfidenceWords = [];
+    for (const w of meta.lowConfidenceWords) {
+      if (typeof w !== "string" || !w.trim() || w.length > 64) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_PAYLOAD",
+          error: `${label}.acousticMetadata.lowConfidenceWords entries must be non-empty strings (max 64 chars).`,
+        };
+      }
+      lowConfidenceWords.push(w.trim());
+    }
+  }
+
+  let words: UtteranceWordTiming[] | undefined;
+  if (meta.words !== undefined) {
+    if (!Array.isArray(meta.words) || meta.words.length > 64) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: `${label}.acousticMetadata.words must be an array of at most 64 word timings.`,
+      };
+    }
+    words = [];
+    for (const item of meta.words) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_PAYLOAD",
+          error: `${label}.acousticMetadata.words entries must be objects.`,
+        };
+      }
+      const w = item as Record<string, unknown>;
+      if (
+        typeof w.text !== "string" ||
+        !w.text.trim() ||
+        w.text.length > 64 ||
+        typeof w.startMs !== "number" ||
+        !Number.isFinite(w.startMs) ||
+        w.startMs < 0 ||
+        typeof w.endMs !== "number" ||
+        !Number.isFinite(w.endMs) ||
+        w.endMs < w.startMs ||
+        typeof w.confidence !== "number" ||
+        !Number.isFinite(w.confidence) ||
+        w.confidence < 0 ||
+        w.confidence > 1
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_PAYLOAD",
+          error: `${label}.acousticMetadata.words contains invalid word timing fields.`,
+        };
+      }
+      words.push({
+        text: w.text.trim(),
+        startMs: w.startMs,
+        endMs: w.endMs,
+        confidence: w.confidence,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      wordCount: Math.round(meta.wordCount),
+      ...(durationRes.value !== undefined ? { durationMs: durationRes.value } : {}),
+      ...(avgRes.value !== undefined ? { avgWordConfidence: avgRes.value } : {}),
+      ...(minRes.value !== undefined ? { minWordConfidence: minRes.value } : {}),
+      ...(eotRes.value !== undefined ? { endOfTurnConfidence: eotRes.value } : {}),
+      ...(lowConfidenceWords && lowConfidenceWords.length > 0 ? { lowConfidenceWords } : {}),
+      ...(words && words.length > 0 ? { words } : {}),
+    },
+  };
+}
+
 function validateTurnStrict(
   raw: unknown,
   label: string,
@@ -331,6 +484,14 @@ function validateTurnStrict(
     };
   }
 
+  const acousticResult = validateAcousticMetadataStrict(
+    candidate.acousticMetadata,
+    label,
+  );
+  if (!acousticResult.ok) {
+    return acousticResult;
+  }
+
   return {
     ok: true,
     value: {
@@ -339,6 +500,7 @@ function validateTurnStrict(
       text,
       timestamp,
       isFinal: true,
+      ...(acousticResult.value ? { acousticMetadata: acousticResult.value } : {}),
     },
   };
 }
@@ -425,6 +587,19 @@ export function validateSuggestionPayload(
     return summaryResult;
   }
 
+  let mode: SuggestionMode = "reply";
+  if (body.mode !== undefined) {
+    if (body.mode !== "reconstruct" && body.mode !== "reply") {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PAYLOAD",
+        error: 'mode must be either "reconstruct" or "reply" when provided.',
+      };
+    }
+    mode = body.mode;
+  }
+
   if (
     body.forceSuggest !== undefined &&
     typeof body.forceSuggest !== "boolean"
@@ -440,6 +615,7 @@ export function validateSuggestionPayload(
   return {
     ok: true,
     value: {
+      mode,
       history,
       latestFinalUtterance: latestResult.value,
       activePartialText,

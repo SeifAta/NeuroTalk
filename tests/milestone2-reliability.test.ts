@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
+import { build as viteBuild, createServer as createViteServer } from "vite";
 import type { FinalizedUtterance } from "../src/types/transcription.ts";
 import type { ConversationTurn } from "../src/types/suggestions.ts";
 import {
@@ -26,7 +31,11 @@ import {
   parseAndNormalizeGeminiSuggestionText,
   SuggestionServiceError,
 } from "../server/suggestionService.ts";
-import { SERVER_BOOT_ID, SERVER_STARTED_AT } from "../server/versionInfo.ts";
+import {
+  computeBuildFingerprint,
+  SERVER_BOOT_ID,
+  SERVER_STARTED_AT,
+} from "../server/versionInfo.ts";
 import {
   createApiApp,
   toProxySafeSuggestionErrorStatus,
@@ -854,4 +863,244 @@ test("14. Client parser distinguishes warmup.html (SERVER_UNAVAILABLE_HTML) from
   assert.equal(authResult.error.code, "PROXY_AUTH_REDIRECT");
   assert.match(authResult.error.message, /Reload the preview/i);
 });
+
+test("15. Deterministic build ID: identical source trees and separate module evaluations produce identical SHA-256 build IDs", async () => {
+  assert.match(
+    SERVER_BOOT_ID,
+    /^[0-9a-f]{64}$/,
+    "SERVER_BOOT_ID must be a 64-char SHA-256 hex digest",
+  );
+
+  // Separate runtime contexts (native Node 22 vs tsx) must produce the exact same SERVER_BOOT_ID
+  // while keeping SERVER_STARTED_AT as an independent startup timestamp.
+  const nodeOutput = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      "import('./server/versionInfo.ts').then(m => console.log(JSON.stringify({ id: m.SERVER_BOOT_ID, startedAt: m.SERVER_STARTED_AT })))",
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  const nodeParsed = JSON.parse(nodeOutput) as { id: string; startedAt: string };
+  assert.equal(nodeParsed.id, SERVER_BOOT_ID);
+  assert.notEqual(nodeParsed.startedAt, SERVER_STARTED_AT);
+
+  // Identical source trees in two separate directories produce identical fingerprints
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "neurotalk-buildid-"));
+  try {
+    const treeA = path.join(tmpBase, "treeA");
+    const treeB = path.join(tmpBase, "treeB");
+    for (const root of [treeA, treeB]) {
+      fs.mkdirSync(path.join(root, "src"), { recursive: true });
+      fs.mkdirSync(path.join(root, "server"), { recursive: true });
+    }
+    // Write files in different orders to ensure deterministic sorting
+    fs.writeFileSync(path.join(treeA, "package.json"), '{"name":"nt"}\n');
+    fs.writeFileSync(path.join(treeA, "src", "App.tsx"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(treeA, "server", "a.ts"), "export const a = 1;\n");
+
+    fs.writeFileSync(path.join(treeB, "server", "a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(treeB, "src", "App.tsx"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(treeB, "package.json"), '{"name":"nt"}\n');
+
+    const idA = computeBuildFingerprint(treeA);
+    const idB = computeBuildFingerprint(treeB);
+    assert.match(idA, /^[0-9a-f]{64}$/);
+    assert.equal(idA, idB);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+
+  // Repeated /api/health calls return the cached boot ID without recomputation drift
+  const app = createApiApp();
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    const { port } = server.address() as AddressInfo;
+    const res1 = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const res2 = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const body1 = (await res1.json()) as { serverBootId: string; startedAt: string };
+    const body2 = (await res2.json()) as { serverBootId: string; startedAt: string };
+    assert.equal(body1.serverBootId, SERVER_BOOT_ID);
+    assert.equal(body2.serverBootId, SERVER_BOOT_ID);
+    assert.equal(body1.startedAt, SERVER_STARTED_AT);
+    assert.equal(body2.startedAt, SERVER_STARTED_AT);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("16. Build ID sensitivity: relevant source changes update the fingerprint while excluded generated/transient files do not", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "neurotalk-sensitivity-"));
+  try {
+    fs.mkdirSync(path.join(tmpBase, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmpBase, "server"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, "package.json"), '{"name":"nt"}\n');
+    fs.writeFileSync(path.join(tmpBase, "index.html"), "<html></html>\n");
+    fs.writeFileSync(path.join(tmpBase, "src", "App.tsx"), "export default function App() { return null; }\n");
+    fs.writeFileSync(path.join(tmpBase, "server.ts"), "export const ok = true;\n");
+
+    const baselineId = computeBuildFingerprint(tmpBase);
+
+    // Excluded directories and transient files must not change the fingerprint
+    fs.mkdirSync(path.join(tmpBase, "dist", "assets"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, "dist", "assets", "index-123.js"), "console.log('built');");
+    fs.mkdirSync(path.join(tmpBase, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, "node_modules", "pkg", "index.js"), "module.exports = 1;");
+    fs.mkdirSync(path.join(tmpBase, ".vite", "deps"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, ".vite", "deps", "react.js"), "// cache");
+    fs.mkdirSync(path.join(tmpBase, ".cache"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, ".cache", "state.json"), "{}");
+    fs.mkdirSync(path.join(tmpBase, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, "tests", "unit.test.ts"), "// test change");
+    fs.writeFileSync(path.join(tmpBase, ".env"), "GEMINI_API_KEY=secret");
+    fs.writeFileSync(path.join(tmpBase, ".env.local"), "PORT=3000");
+    fs.writeFileSync(path.join(tmpBase, "server.log"), "boot log");
+    fs.writeFileSync(path.join(tmpBase, "src", "draft.tmp"), "temp");
+    fs.writeFileSync(path.join(tmpBase, ".DS_Store"), "mac");
+    fs.writeFileSync(path.join(tmpBase, "tsconfig.tsbuildinfo"), "{}");
+    fs.writeFileSync(path.join(tmpBase, "vite.config.ts.timestamp-12345.mjs"), "// vite temp");
+
+    assert.equal(computeBuildFingerprint(tmpBase), baselineId);
+
+    // Editing a relevant source file must change the fingerprint
+    fs.writeFileSync(
+      path.join(tmpBase, "src", "App.tsx"),
+      "export default function App() { return 'updated'; }\n",
+    );
+    const afterSourceEdit = computeBuildFingerprint(tmpBase);
+    assert.notEqual(afterSourceEdit, baselineId);
+
+    // Renaming a source file without changing contents must also change the fingerprint
+    fs.renameSync(
+      path.join(tmpBase, "src", "App.tsx"),
+      path.join(tmpBase, "src", "MainApp.tsx"),
+    );
+    const afterRename = computeBuildFingerprint(tmpBase);
+    assert.notEqual(afterRename, afterSourceEdit);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("17. Fresh development Vite bundle matches /api/health serverBootId", async () => {
+  const app = createApiApp();
+  const vite = await createViteServer({
+    server: { middlewareMode: true, hmr: false },
+    appType: "spa",
+  });
+  app.use(vite.middlewares);
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as {
+      ok: boolean;
+      serverBootId: string;
+      startedAt: string;
+      mode: string;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.serverBootId, SERVER_BOOT_ID);
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.ok(
+      htmlText.includes("/@vite/client"),
+      "Dev HTML entry must include Vite client loader that imports /@vite/env",
+    );
+
+    const envRes = await fetch(`${baseUrl}/@vite/env`);
+    assert.equal(envRes.status, 200);
+    const envText = await envRes.text();
+    const match = envText.match(/"__NEUROTALK_BUNDLE_ID__":\s*"([0-9a-f]{64})"/);
+    assert.ok(
+      match,
+      "Vite /@vite/env must define __NEUROTALK_BUNDLE_ID__ as a 64-char SHA-256 hex string",
+    );
+    assert.equal(match[1], health.serverBootId);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await vite.close();
+  }
+});
+
+test("18. Production Vite build embeds the same build ID as the production server even after dist/ is written", async () => {
+  const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "neurotalk-prod-dist-"));
+  try {
+    await viteBuild({
+      logLevel: "silent",
+      build: {
+        outDir: tmpOutDir,
+        emptyOutDir: true,
+      },
+    });
+
+    const assetsDir = path.join(tmpOutDir, "assets");
+    const jsFiles = fs
+      .readdirSync(assetsDir)
+      .filter((file) => file.endsWith(".js"));
+    assert.ok(jsFiles.length > 0, "Expected production JS bundle in assets/");
+
+    const bundleContents = jsFiles
+      .map((file) => fs.readFileSync(path.join(assetsDir, file), "utf8"))
+      .join("\n");
+
+    assert.ok(
+      bundleContents.includes(SERVER_BOOT_ID),
+      "Production JS bundle must contain the exact deterministic SERVER_BOOT_ID",
+    );
+
+    // Simulate separate production Node server startup after dist/ exists
+    const prodServerBootId = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        "import('./server/versionInfo.ts').then(m => process.stdout.write(m.SERVER_BOOT_ID))",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, NODE_ENV: "production" },
+      },
+    );
+    assert.equal(prodServerBootId, SERVER_BOOT_ID);
+  } finally {
+    fs.rmSync(tmpOutDir, { recursive: true, force: true });
+  }
+});
+
+test("19. Stale client bundle detection remains active when clientBundleId differs from serverBootId", () => {
+  const appSource = fs.readFileSync(
+    path.resolve(process.cwd(), "src/App.tsx"),
+    "utf8",
+  );
+  assert.match(
+    appSource,
+    /\[NeuroTalk version\] Preview bundle differs from running server/,
+  );
+  assert.match(
+    appSource,
+    /data\.serverBootId === clientBundleId/,
+  );
+
+  // Simulate an older client bundle talking to a newer server build
+  const staleClientBundleId = "0".repeat(64);
+  const currentServerBootId = SERVER_BOOT_ID;
+  assert.notEqual(staleClientBundleId, currentServerBootId);
+  const versionMatch =
+    Boolean(currentServerBootId) && currentServerBootId === staleClientBundleId;
+  assert.equal(versionMatch, false);
+});
+
 

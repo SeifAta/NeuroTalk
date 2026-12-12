@@ -9,10 +9,110 @@ import type {
   FinalizedUtterance,
   ListeningStatus,
   TranscriptionError,
+  UtteranceAcousticMetadata,
+  UtteranceWordTiming,
 } from "../types/transcription";
 
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_MS = 100;
+const LOW_WORD_CONFIDENCE_THRESHOLD = 0.75;
+const MAX_STORED_WORD_TIMINGS = 64;
+
+function roundConfidence(value: number): number {
+  return Math.round(Math.max(0, Math.min(1, value)) * 1000) / 1000;
+}
+
+/**
+ * Extracts genuine timing and ASR confidence metadata exposed on an AssemblyAI
+ * Universal Streaming v3 `TurnEvent`. Never fabricates acoustic values when fields
+ * are absent.
+ */
+export function extractTurnAcousticMetadata(
+  turn: Pick<TurnEvent, "transcript" | "words" | "end_of_turn_confidence">,
+): UtteranceAcousticMetadata | undefined {
+  const rawWords = Array.isArray(turn.words) ? turn.words : [];
+  const validWords: UtteranceWordTiming[] = [];
+
+  for (const w of rawWords) {
+    if (!w || typeof w.text !== "string") continue;
+    const text = w.text.trim();
+    if (!text) continue;
+    if (
+      typeof w.start !== "number" ||
+      !Number.isFinite(w.start) ||
+      typeof w.end !== "number" ||
+      !Number.isFinite(w.end) ||
+      typeof w.confidence !== "number" ||
+      !Number.isFinite(w.confidence)
+    ) {
+      continue;
+    }
+    const startMs = Math.max(0, Math.round(w.start));
+    const endMs = Math.max(startMs, Math.round(w.end));
+    validWords.push({
+      text,
+      startMs,
+      endMs,
+      confidence: roundConfidence(w.confidence),
+    });
+  }
+
+  const endOfTurnConfidence =
+    typeof turn.end_of_turn_confidence === "number" &&
+    Number.isFinite(turn.end_of_turn_confidence)
+      ? roundConfidence(turn.end_of_turn_confidence)
+      : undefined;
+
+  const transcriptWords = (turn.transcript ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (validWords.length === 0) {
+    if (transcriptWords.length === 0 && endOfTurnConfidence === undefined) {
+      return undefined;
+    }
+    return {
+      wordCount: transcriptWords.length,
+      ...(endOfTurnConfidence !== undefined ? { endOfTurnConfidence } : {}),
+    };
+  }
+
+  const firstStart = validWords[0].startMs;
+  const lastEnd = validWords[validWords.length - 1].endMs;
+  const durationMs = Math.max(0, lastEnd - firstStart);
+
+  let confidenceSum = 0;
+  let minConfidence = 1;
+  const lowConfidenceSeen = new Set<string>();
+  const lowConfidenceWords: string[] = [];
+
+  for (const word of validWords) {
+    confidenceSum += word.confidence;
+    if (word.confidence < minConfidence) {
+      minConfidence = word.confidence;
+    }
+    if (word.confidence < LOW_WORD_CONFIDENCE_THRESHOLD) {
+      const normalized = word.text.trim();
+      if (normalized && !lowConfidenceSeen.has(normalized.toLowerCase())) {
+        lowConfidenceSeen.add(normalized.toLowerCase());
+        if (lowConfidenceWords.length < 12) {
+          lowConfidenceWords.push(normalized);
+        }
+      }
+    }
+  }
+
+  return {
+    durationMs,
+    wordCount: validWords.length,
+    avgWordConfidence: roundConfidence(confidenceSum / validWords.length),
+    minWordConfidence: roundConfidence(minConfidence),
+    ...(endOfTurnConfidence !== undefined ? { endOfTurnConfidence } : {}),
+    ...(lowConfidenceWords.length > 0 ? { lowConfidenceWords } : {}),
+    words: validWords.slice(0, MAX_STORED_WORD_TIMINGS),
+  };
+}
 
 /**
  * Experimental AssemblyAI turn-detection configuration tuned to reduce
@@ -347,13 +447,20 @@ export function useSpeechTranscription() {
       if (!text) return;
 
       const utteranceId = `${mySessionId}:${turn.turn_order}`;
+      const acousticMetadata = extractTurnAcousticMetadata(turn);
       setUtterances((prev) => {
         const existingIdx = prev.findIndex((item) => item.id === utteranceId);
         if (existingIdx !== -1) {
           const updated = [...prev];
+          const prevMeta = updated[existingIdx].acousticMetadata;
+          const nextMeta =
+            acousticMetadata?.words && acousticMetadata.words.length > 0
+              ? acousticMetadata
+              : prevMeta ?? acousticMetadata;
           updated[existingIdx] = {
             ...updated[existingIdx],
             text,
+            ...(nextMeta ? { acousticMetadata: nextMeta } : {}),
           };
           return updated;
         }
@@ -364,6 +471,7 @@ export function useSpeechTranscription() {
             turnOrder: turn.turn_order,
             text,
             timestamp: formatClockTime(new Date()),
+            ...(acousticMetadata ? { acousticMetadata } : {}),
           },
         ];
       });

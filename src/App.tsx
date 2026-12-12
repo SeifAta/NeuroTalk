@@ -88,19 +88,33 @@ export default function App() {
   } = useSpeechTranscription();
 
   const {
+    mode,
+    setMode,
+    utteranceModes,
+    replacedUtteranceKeys,
     liveContext,
     confirmedRepliesCount,
+    roleOverrides,
+    hasPartnerSpeech,
     status: suggestionStatus,
+    targetTurn,
+    suggestionsTurn,
     contextSummary,
     opportunityReason,
     suggestions,
+    uncertaintyLevel,
+    uncertaintyReason,
+    requiresClarification,
+    clarificationPrompt,
     selectedResponse,
+    selectedDraftTargetTurn,
     lastConfirmedResponse,
     error: suggestionError,
     selectSuggestion,
     saveEditedSuggestion,
     confirmSelectedResponse,
     rejectSuggestion,
+    toggleUtteranceRole,
     generateNow,
     clearSelectedResponse,
     dismissConfirmedNotice,
@@ -109,6 +123,7 @@ export default function App() {
   } = useResponseSuggestions({
     utterances,
     partialTranscript,
+    listeningStatus: status,
   });
 
   const handleClearAll = () => {
@@ -217,19 +232,50 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
+        <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
           <div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-              Live English Speech Transcription
+              {mode === "reconstruct"
+                ? "Speech Reconstruction & Live Transcription"
+                : "Live English Speech Transcription"}
             </h1>
             <p className="text-base text-slate-600 mt-1 max-w-2xl">
-              Follow spoken conversation in real time with clear partial captions
-              and an ordered record of completed utterances.
+              {mode === "reconstruct"
+                ? "Speak naturally into the microphone to capture speech recognition and review reconstructed intended messages."
+                : "Capture conversation partner speech in real time and review ranked reply options."}
             </p>
           </div>
-          <p className="text-xs text-slate-500 whitespace-nowrap shrink-0">
-            English · Real-time streaming
-          </p>
+
+          <div
+            role="group"
+            aria-label="Conversation mode"
+            className="inline-flex items-center bg-slate-200/80 p-1 rounded-lg border border-slate-300 self-start md:self-auto shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setMode("reconstruct")}
+              aria-pressed={mode === "reconstruct"}
+              className={`min-h-10 px-3.5 py-2 rounded-md text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap cursor-pointer ${
+                mode === "reconstruct"
+                  ? "bg-blue-700 text-white"
+                  : "text-slate-700 hover:text-slate-900"
+              }`}
+            >
+              Reconstruct My Speech
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("reply")}
+              aria-pressed={mode === "reply"}
+              className={`min-h-10 px-3.5 py-2 rounded-md text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap cursor-pointer ${
+                mode === "reply"
+                  ? "bg-blue-700 text-white"
+                  : "text-slate-700 hover:text-slate-900"
+              }`}
+            >
+              Partner Reply
+            </button>
+          </div>
         </div>
 
         <ListeningControls
@@ -283,21 +329,36 @@ export default function App() {
           </div>
 
           <div className="lg:col-span-7">
-            <FinalizedTranscriptPanel utterances={utterances} />
+            <FinalizedTranscriptPanel
+              utterances={utterances}
+              activeMode={mode}
+              utteranceModes={utteranceModes}
+              replacedUtteranceKeys={replacedUtteranceKeys}
+              roleOverrides={roleOverrides}
+              onToggleUtteranceRole={toggleUtteranceRole}
+            />
           </div>
         </div>
 
         <SuggestionPanel
+          mode={mode}
           liveContext={liveContext}
           confirmedRepliesCount={confirmedRepliesCount}
           status={suggestionStatus}
+          targetTurn={targetTurn}
+          suggestionsTurn={suggestionsTurn}
           contextSummary={contextSummary}
           opportunityReason={opportunityReason}
           suggestions={suggestions}
+          uncertaintyLevel={uncertaintyLevel}
+          uncertaintyReason={uncertaintyReason}
+          requiresClarification={requiresClarification}
+          clarificationPrompt={clarificationPrompt}
           selectedResponse={selectedResponse}
+          selectedDraftTargetTurn={selectedDraftTargetTurn}
           lastConfirmedResponse={lastConfirmedResponse}
           error={suggestionError}
-          hasFinalizedSpeech={utterances.length > 0}
+          hasFinalizedSpeech={hasPartnerSpeech}
           onSelect={selectSuggestion}
           onSaveEdit={saveEditedSuggestion}
           onConfirmSelected={confirmSelectedResponse}
