@@ -1,0 +1,104 @@
+{
+  "sampleId": "0032",
+  "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0032.wav",
+  "speaker": "F01",
+  "isDysarthria": "Yes",
+  "gender": "Female",
+  "durationMs": 7567,
+  "groundTruth": "She had your dark suit in greasy wash water all year.",
+  "asrTranscript": "She had a good crew and we walked all year.",
+  "phoneticEvidence": {
+    "ipaSequence": "s i5 x ai5 k ɑ kh y5 i5 n l y5 x i5 w a x w ɑ ɑ j",
+    "tokenCount": 21,
+    "sampleDurationMs": 7567,
+    "truncated": false,
+    "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+    "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+  },
+  "phonemeInferenceMs": 1141,
+  "conditionA": {
+    "description": "ASR + identical context, without IPA",
+    "latencyMs": 1446,
+    "output": {
+      "mode": "reconstruct",
+      "opportunity": {
+        "shouldSuggest": true,
+        "reason": "The transcript is a complete sentence, but the phrase 'walked all year' may be a misrecognition of a similar-sounding verb or activity."
+      },
+      "context": {
+        "currentTopic": "Reviewing past activity or travel",
+        "summaryLine": "The speaker is reflecting on a period of working or traveling with a group.",
+        "discussionPoints": [
+          "Mentions of a previous group or crew",
+          "Reflection on a duration of time spent together",
+          "Uncertainty regarding the verb 'walked'"
+        ]
+      },
+      "suggestions": [
+        {
+          "id": "torgo-0032-5:cand:1",
+          "rank": 1,
+          "text": "She had a good crew and we worked all year.",
+          "intentLabel": "Suggested reconstruction",
+          "candidateKind": "reconstruction",
+          "relevanceScore": 0.96
+        },
+        {
+          "id": "torgo-0032-5:cand:2",
+          "rank": 2,
+          "text": "She had a good crew and we walked all year.",
+          "intentLabel": "Alternative interpretation",
+          "candidateKind": "alternative",
+          "relevanceScore": 0.86
+        }
+      ],
+      "uncertaintyLevel": "uncertain",
+      "requiresClarification": false
+    }
+  },
+  "conditionB": {
+    "description": "Same ASR + same context + IPA",
+    "latencyMs": 1308,
+    "output": {
+      "mode": "reconstruct",
+      "opportunity": {
+        "shouldSuggest": true,
+        "reason": "The ASR output appears to be a misrecognition of the speaker's intended sentence based on the provided IPA phonetics."
+      },
+      "context": {
+        "currentTopic": "Discussing medical or physical activity",
+        "summaryLine": "The speaker is reflecting on a period of time spent walking with a group.",
+        "discussionPoints": [
+          "Speaker mentioned walking with a group",
+          "Reflecting on a year-long activity"
+        ]
+      },
+      "suggestions": [
+        {
+          "id": "torgo-0032-5:cand:1",
+          "rank": 1,
+          "text": "She had a good crew and we walked all year.",
+          "intentLabel": "Suggested reconstruction",
+          "candidateKind": "reconstruction",
+          "relevanceScore": 0.9
+        },
+        {
+          "id": "torgo-0032-5:cand:2",
+          "rank": 2,
+          "text": "We had a good walk.",
+          "intentLabel": "Alternative interpretation",
+          "candidateKind": "alternative",
+          "relevanceScore": 0.61
+        }
+      ],
+      "uncertaintyLevel": "uncertain",
+      "requiresClarification": false
+    }
+  },
+  "comparison": {
+    "transcriptIdentical": true,
+    "contextIdentical": true,
+    "ipaOnlyDifference": true
+  },
+  "completedAt": "2026-12-12T18:18:25.005Z"
+}

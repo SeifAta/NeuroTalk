@@ -1,0 +1,2056 @@
+[
+  {
+    "sampleId": "0061",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0061.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1167,
+    "groundTruth": "dark",
+    "asrTranscript": "Like",
+    "phoneticEvidence": {
+      "ipaSequence": "n aː k",
+      "tokenCount": 3,
+      "sampleDurationMs": 1167,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 184,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1249,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The input word 'Like' is highly ambiguous and likely represents a fragment of a larger intended thought."
+        },
+        "context": {
+          "currentTopic": "Communication attempt",
+          "summaryLine": "The speaker uttered a single word, 'Like', which is currently ambiguous.",
+          "discussionPoints": [
+            "Speaker said 'Like'.",
+            "No prior context provided to determine the intent behind this utterance."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please elaborate on what you meant by 'Like'?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1055,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The utterance 'Like' is a single word fragment that is ambiguous and likely incomplete, requiring user clarification."
+        },
+        "context": {
+          "currentTopic": "Communication fragment clarification",
+          "summaryLine": "The speaker said 'Like', which is an incomplete thought.",
+          "discussionPoints": [
+            "No prior conversational topic established",
+            "Current utterance is a single, isolated word",
+            "Phonetic evidence is insufficient to disambiguate intent"
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "You said 'Like'. Could you please finish your sentence or tell me what you meant?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:17:35.681Z"
+  },
+  {
+    "sampleId": "0102",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0102.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 943,
+    "groundTruth": "bug",
+    "asrTranscript": "Mug.",
+    "phoneticEvidence": {
+      "ipaSequence": "m a n k",
+      "tokenCount": 4,
+      "sampleDurationMs": 943,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 145,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1539,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user provided a single word that likely indicates a request for an object."
+        },
+        "context": {
+          "currentTopic": "Requesting a mug",
+          "summaryLine": "The user is requesting a mug.",
+          "discussionPoints": [
+            "User stated 'Mug'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0102-2:cand:1",
+            "rank": 1,
+            "text": "I would like my mug.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.89
+          },
+          {
+            "id": "torgo-0102-2:cand:2",
+            "rank": 2,
+            "text": "Can I have my mug?",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.82
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1666,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is attempting to request a drink or item, and the ASR is too brief and potentially misrecognized based on phonetic data."
+        },
+        "context": {
+          "currentTopic": "Drink or cup request",
+          "summaryLine": "The user provided a single-word utterance that is phonetically ambiguous.",
+          "discussionPoints": [
+            "User said 'Mug'.",
+            "Phonetic evidence suggests a sound closer to 'monk' or 'much' than 'mug'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0102-2:cand:1",
+            "rank": 1,
+            "text": "I want a mug.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.77
+          },
+          {
+            "id": "torgo-0102-2:cand:2",
+            "rank": 2,
+            "text": "I want much.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.5
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:17:44.104Z"
+  },
+  {
+    "sampleId": "0017",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0017.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 2413,
+    "groundTruth": "double",
+    "asrTranscript": "double",
+    "phoneticEvidence": {
+      "ipaSequence": "d ɑ m",
+      "tokenCount": 3,
+      "sampleDurationMs": 2413,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 297,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1309,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user provided a single word that is ambiguous in isolation."
+        },
+        "context": {
+          "currentTopic": "Clarifying utterance content",
+          "summaryLine": "The user said the word 'double'.",
+          "discussionPoints": [
+            "The input is a single ambiguous word.",
+            "No prior conversation context provided to clarify meaning."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what you mean by 'double'?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1602,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's speech was brief and potentially ambiguous, requiring confirmation of the intended word."
+        },
+        "context": {
+          "currentTopic": "Vocabulary confirmation",
+          "summaryLine": "The user spoke a single word that was transcribed as 'double'.",
+          "discussionPoints": [
+            "ASR captured 'double'.",
+            "IPA analysis suggests phonemes resembling /d ɑ m/, which may indicate 'dam', 'dome', or 'done'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0017-3:cand:1",
+            "rank": 1,
+            "text": "double",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.86
+          },
+          {
+            "id": "torgo-0017-3:cand:2",
+            "rank": 2,
+            "text": "done",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.58
+          },
+          {
+            "id": "torgo-0017-3:cand:3",
+            "rank": 3,
+            "text": "dome",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.51
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:17:54.144Z"
+  },
+  {
+    "sampleId": "0051",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0051.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1384,
+    "groundTruth": "rage",
+    "asrTranscript": "Make.",
+    "phoneticEvidence": {
+      "ipaSequence": "m eː",
+      "tokenCount": 2,
+      "sampleDurationMs": 1384,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 183,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1174,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's input 'Make' is incomplete and likely a fragment of a larger request."
+        },
+        "context": {
+          "currentTopic": "Communication attempt",
+          "summaryLine": "The user provided a single word 'Make'.",
+          "discussionPoints": [
+            "User stated 'Make'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what you would like to make or do?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 7798,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "User explicitly requested reconstruction for the latest finalized ASR turn."
+        },
+        "context": {
+          "currentTopic": "Unclear request",
+          "summaryLine": "The speaker said 'Make.' without prior context.",
+          "discussionPoints": [
+            "ASR transcribed 'Make.'"
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "uncertaintyReason": "Single-word utterance 'Make.' lacks context and could be incomplete or an ASR substitution.",
+        "requiresClarification": true,
+        "clarificationPrompt": "Did you mean 'make' something, or another word like 'me' or 'may'?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:18:08.736Z"
+  },
+  {
+    "sampleId": "0032",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0032.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 7567,
+    "groundTruth": "She had your dark suit in greasy wash water all year.",
+    "asrTranscript": "She had a good crew and we walked all year.",
+    "phoneticEvidence": {
+      "ipaSequence": "s i5 x ai5 k ɑ kh y5 i5 n l y5 x i5 w a x w ɑ ɑ j",
+      "tokenCount": 21,
+      "sampleDurationMs": 7567,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 1141,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1446,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The transcript is a complete sentence, but the phrase 'walked all year' may be a misrecognition of a similar-sounding verb or activity."
+        },
+        "context": {
+          "currentTopic": "Reviewing past activity or travel",
+          "summaryLine": "The speaker is reflecting on a period of working or traveling with a group.",
+          "discussionPoints": [
+            "Mentions of a previous group or crew",
+            "Reflection on a duration of time spent together",
+            "Uncertainty regarding the verb 'walked'"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0032-5:cand:1",
+            "rank": 1,
+            "text": "She had a good crew and we worked all year.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.96
+          },
+          {
+            "id": "torgo-0032-5:cand:2",
+            "rank": 2,
+            "text": "She had a good crew and we walked all year.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.86
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1308,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The ASR output appears to be a misrecognition of the speaker's intended sentence based on the provided IPA phonetics."
+        },
+        "context": {
+          "currentTopic": "Discussing medical or physical activity",
+          "summaryLine": "The speaker is reflecting on a period of time spent walking with a group.",
+          "discussionPoints": [
+            "Speaker mentioned walking with a group",
+            "Reflecting on a year-long activity"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0032-5:cand:1",
+            "rank": 1,
+            "text": "She had a good crew and we walked all year.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.9
+          },
+          {
+            "id": "torgo-0032-5:cand:2",
+            "rank": 2,
+            "text": "We had a good walk.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.61
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:18:25.005Z"
+  },
+  {
+    "sampleId": "0104",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0104.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 4406,
+    "groundTruth": "yet he still thinks as swiftly as ever.",
+    "asrTranscript": "Yeah, he still thinks I'm the player ever.",
+    "phoneticEvidence": {
+      "ipaSequence": "j iɛ5 i5 x k ʉ t iː k æ n ts uː p l eɪ ɚ æ w ɚ",
+      "tokenCount": 20,
+      "sampleDurationMs": 4406,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 586,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1881,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The phrase 'I'm the player ever' is semantically incomplete and likely contains an ASR transcription error regarding the speaker's intent."
+        },
+        "context": {
+          "currentTopic": "Interpersonal perception and reputation",
+          "summaryLine": "The user is expressing concern about how someone perceives their character or past actions.",
+          "discussionPoints": [
+            "Speaker believes someone has a strong opinion about them",
+            "ASR captured 'I'm the player ever', which is likely a misrecognition"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0104-6:cand:1",
+            "rank": 1,
+            "text": "Yeah, he still thinks I'm the best player ever.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.9
+          },
+          {
+            "id": "torgo-0104-6:cand:2",
+            "rank": 2,
+            "text": "Yeah, he still thinks I'm the worst player ever.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.72
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1437,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The phrase 'player ever' is semantically incomplete, suggesting a likely misrecognition of a comparative or superlative adjective."
+        },
+        "context": {
+          "currentTopic": "Interpersonal perception and opinions",
+          "summaryLine": "The user is discussing someone's opinion of their abilities or character.",
+          "discussionPoints": [
+            "Speaker is reflecting on a personal relationship.",
+            "The current turn involves a sentiment about how they are perceived."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0104-6:cand:1",
+            "rank": 1,
+            "text": "Yeah, he still thinks I'm the best player ever.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.96
+          },
+          {
+            "id": "torgo-0104-6:cand:2",
+            "rank": 2,
+            "text": "Yeah, he still thinks I'm the player here.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.72
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:18:38.007Z"
+  },
+  {
+    "sampleId": "0014",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0014.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 6562,
+    "groundTruth": "he slowly takes a short walk in the open air each day.",
+    "asrTranscript": "He slowly takes a slow walk in the open air again.",
+    "phoneticEvidence": {
+      "ipaSequence": "h i5 s o5 l i kh iɛ5 n s o5 w a5 ɪ n n p i5 ŋ ei5 j y5 k eɪ",
+      "tokenCount": 24,
+      "sampleDurationMs": 6562,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 827,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1244,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's speech is grammatically complete and intelligible."
+        },
+        "context": {
+          "currentTopic": "Walking in open air",
+          "summaryLine": "The user described taking a walk outside.",
+          "discussionPoints": [
+            "User stated they are walking in the open air.",
+            "The message appears to be a descriptive observation."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0014-7:cand:1",
+            "rank": 1,
+            "text": "He slowly takes a slow walk in the open air again.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1388,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is expressing a desire or intent related to physical activity or mobility."
+        },
+        "context": {
+          "currentTopic": "Outdoor walking activity",
+          "summaryLine": "The speaker mentioned taking a walk in the open air.",
+          "discussionPoints": [
+            "Speaker reports moving slowly outdoors.",
+            "The speaker is reflecting on recent mobility."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0014-7:cand:1",
+            "rank": 1,
+            "text": "He slowly takes a slow walk in the open air again.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:18:52.627Z"
+  },
+  {
+    "sampleId": "0031",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F01\\Session1\\Wav\\0031.wav",
+    "speaker": "F01",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 4611,
+    "groundTruth": "The quick brown fox jumps over the lazy dog.",
+    "asrTranscript": "The quick brown fox jumps over the lazy dog.",
+    "phoneticEvidence": {
+      "ipaSequence": "d ʌ k i k b aː p aː ɡ ʌ m h ʉ uː l ə l aɪ l i ɡ aː",
+      "tokenCount": 23,
+      "sampleDurationMs": 4611,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 670,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1380,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user provided a common lipogrammatic test sentence that appears complete and accurately transcribed."
+        },
+        "context": {
+          "currentTopic": "Communication test sentence",
+          "summaryLine": "The user recited the full pangram of a quick brown fox.",
+          "discussionPoints": [
+            "User stated: The quick brown fox jumps over the lazy dog."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0031-8:cand:1",
+            "rank": 1,
+            "text": "The quick brown fox jumps over the lazy dog.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1572,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's ASR output is a common pangram test phrase, and while the phonetics are significantly degraded, the ASR confidence for the sentence is high enough to present as the intended output."
+        },
+        "context": {
+          "currentTopic": "Communication test phrase",
+          "summaryLine": "The user recited the standard pangram phrase.",
+          "discussionPoints": [
+            "User successfully completed the pangram test.",
+            "The input reflects a common test sentence used to assess speech intelligibility."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0031-8:cand:1",
+            "rank": 1,
+            "text": "The quick brown fox jumps over the lazy dog.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:05.279Z"
+  },
+  {
+    "sampleId": "0042",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session3\\Wav\\0042.wav",
+    "speaker": "F03",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1915,
+    "groundTruth": "mill",
+    "asrTranscript": "mail",
+    "phoneticEvidence": {
+      "ipaSequence": "m eː",
+      "tokenCount": 2,
+      "sampleDurationMs": 1915,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 252,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1448,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The input 'mail' is ambiguous and likely incomplete; the user may be intending to request, check, or send mail."
+        },
+        "context": {
+          "currentTopic": "Mail communication",
+          "summaryLine": "The user expressed the single word 'mail'.",
+          "discussionPoints": [
+            "User uttered 'mail' without further specification."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I heard you say 'mail'. Are you looking for your mail, or do you need help sending or reading a message?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 5491,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "User explicitly requested reconstruction for the latest finalized ASR turn."
+        },
+        "context": {
+          "currentTopic": "Mail",
+          "summaryLine": "The speaker said a single word, 'mail'.",
+          "discussionPoints": [
+            "mail"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0042-9:cand:1",
+            "rank": 1,
+            "text": "Mail.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.9
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "uncertaintyReason": "Single word without surrounding context.",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:18.632Z"
+  },
+  {
+    "sampleId": "0165",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session1\\Wav\\0165.wav",
+    "speaker": "F03",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1255,
+    "groundTruth": "yes",
+    "asrTranscript": "Yes.",
+    "phoneticEvidence": {
+      "ipaSequence": "j a s",
+      "tokenCount": 3,
+      "sampleDurationMs": 1255,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 164,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1583,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user confirmed their previous statement with 'Yes'."
+        },
+        "context": {
+          "currentTopic": "User confirmation",
+          "summaryLine": "The user confirmed their previous intent.",
+          "discussionPoints": [
+            "User stated 'Yes'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0165-10:cand:1",
+            "rank": 1,
+            "text": "Yes.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1195,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's input 'Yes' is clear and requires no reconstruction, but confirms the previous interaction."
+        },
+        "context": {
+          "currentTopic": "Confirmation of statement",
+          "summaryLine": "The user provided a confirmation in response to a preceding query.",
+          "discussionPoints": [
+            "Speaker responded to previous inquiry with 'Yes'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0165-10:cand:1",
+            "rank": 1,
+            "text": "Yes.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:27.003Z"
+  },
+  {
+    "sampleId": "0128",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session1\\Wav\\0128.wav",
+    "speaker": "F03",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1196,
+    "groundTruth": "select",
+    "asrTranscript": "Select.",
+    "phoneticEvidence": {
+      "ipaSequence": "s ə l ɛ t",
+      "tokenCount": 5,
+      "sampleDurationMs": 1196,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 155,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1301,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is attempting to perform an action on a screen or interface, but the single word 'Select' is ambiguous without knowing the target item."
+        },
+        "context": {
+          "currentTopic": "Digital interface selection",
+          "summaryLine": "The user is interacting with an interface.",
+          "discussionPoints": [
+            "User command: Select"
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "What would you like to select?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1251,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's input 'Select' is brief but acoustically and linguistically consistent with a desire to choose an item or option."
+        },
+        "context": {
+          "currentTopic": "Making a selection",
+          "summaryLine": "The user is attempting to select an option.",
+          "discussionPoints": [
+            "User provided the input 'Select'."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0128-11:cand:1",
+            "rank": 1,
+            "text": "Select.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:34.957Z"
+  },
+  {
+    "sampleId": "0062",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session3\\Wav\\0062.wav",
+    "speaker": "F03",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 1330,
+    "groundTruth": "cork",
+    "asrTranscript": "cork",
+    "phoneticEvidence": {
+      "ipaSequence": "k uː k",
+      "tokenCount": 3,
+      "sampleDurationMs": 1330,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 187,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1266,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The single word 'cork' is highly ambiguous and requires clarification to determine the user's intent."
+        },
+        "context": {
+          "currentTopic": "Identifying the intended meaning",
+          "summaryLine": "The user provided the single word 'cork'.",
+          "discussionPoints": [
+            "No prior conversation context is available.",
+            "The input consists of a single word 'cork'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what you mean by 'cork'? Are you referring to an object, or perhaps something else?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 993,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The input 'cork' is highly ambiguous and requires clarification to determine if the user intends to say a word like 'clock', 'cook', or something else."
+        },
+        "context": {
+          "currentTopic": "Speech clarification",
+          "summaryLine": "The user is attempting to communicate a single word which was transcribed as 'cork'.",
+          "discussionPoints": [
+            "User spoke the word: 'cork'.",
+            "Phonetic evidence: /k uː k/."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I heard 'cork', but could you clarify what you meant to say?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:42.824Z"
+  },
+  {
+    "sampleId": "0159",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session2\\Wav\\0159.wav",
+    "speaker": "F03",
+    "isDysarthria": "Yes",
+    "gender": "Female",
+    "durationMs": 3130,
+    "groundTruth": "Swing your arm as high as you can.",
+    "asrTranscript": "Swing your arm as high as you can.",
+    "phoneticEvidence": {
+      "ipaSequence": "s w ɪ ŋ j ɚ ɑː n ɑː s h aɪ z j ɚ k æ n",
+      "tokenCount": 18,
+      "sampleDurationMs": 3130,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 389,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1157,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user provided a clear and complete imperative sentence that functions as an instruction."
+        },
+        "context": {
+          "currentTopic": "Physical therapy instruction",
+          "summaryLine": "The user is providing an instruction to swing an arm.",
+          "discussionPoints": [
+            "User instructed to swing arm as high as possible."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0159-13:cand:1",
+            "rank": 1,
+            "text": "Swing your arm as high as you can.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 957,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's ASR is clear and intelligible, matching the phonetic evidence of a command regarding arm movement."
+        },
+        "context": {
+          "currentTopic": "Physical therapy arm exercise",
+          "summaryLine": "The speaker is providing an instruction for arm movement.",
+          "discussionPoints": [
+            "User instructed to swing arm as high as possible."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0159-13:cand:1",
+            "rank": 1,
+            "text": "Swing your arm as high as you can.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:19:52.768Z"
+  },
+  {
+    "sampleIndex": 13,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session1\\Wav\\0075.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleIndex": 14,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session1\\Wav\\0028.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleIndex": 15,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Female_dysarthria\\F03\\Session3\\Wav\\0134.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleId": "0336",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0336.wav",
+    "speaker": "M03",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2320,
+    "groundTruth": "spain",
+    "asrTranscript": "Spain.",
+    "phoneticEvidence": {
+      "ipaSequence": "s p eɪ n",
+      "tokenCount": 4,
+      "sampleDurationMs": 2320,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 360,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1687,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user said 'Spain', which may be a misrecognition of a physical state or a need due to the typical context of dysarthric communication."
+        },
+        "context": {
+          "currentTopic": "Physical discomfort or location",
+          "summaryLine": "The user uttered 'Spain', which is ambiguous.",
+          "discussionPoints": [
+            "User uttered a single word 'Spain'.",
+            "No prior context provided to ground the meaning."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0336-17:cand:1",
+            "rank": 1,
+            "text": "I am in pain.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.84
+          },
+          {
+            "id": "torgo-0336-17:cand:2",
+            "rank": 2,
+            "text": "Spain.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.65
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "uncertaintyReason": "The word 'Spain' is phonetically similar to 'pain' but is also a standalone word, making the intent ambiguous.",
+        "requiresClarification": true,
+        "clarificationPrompt": "Did you mean you are in pain, or were you referring to the country Spain?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1328,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is attempting to communicate, but the single word 'Spain' is ambiguous without further context."
+        },
+        "context": {
+          "currentTopic": "Geographic or travel interest",
+          "summaryLine": "The user said the word 'Spain'.",
+          "discussionPoints": [
+            "Speaker uttered the word 'Spain'.",
+            "No prior context provided to clarify meaning."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Did you mean you are talking about the country Spain, or were you trying to say something else?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:20:10.637Z"
+  },
+  {
+    "sampleId": "0225",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0225.wav",
+    "speaker": "M03",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2510,
+    "groundTruth": "toot",
+    "asrTranscript": "tut",
+    "phoneticEvidence": {
+      "ipaSequence": "t uː t",
+      "tokenCount": 3,
+      "sampleDurationMs": 2510,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 366,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1344,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The input 'tut' is highly ambiguous and likely a partial or misrecognized utterance that requires user clarification."
+        },
+        "context": {
+          "currentTopic": "Communication clarification",
+          "summaryLine": "The user provided an ambiguous single-word input.",
+          "discussionPoints": [
+            "ASR captured 'tut'",
+            "Input is too brief for reliable intent inference"
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I'm sorry, I didn't quite catch that. Could you please repeat or rephrase your message?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1514,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's input 'tut' is phonetically underspecified and likely a truncated or misrecognized attempt at a word."
+        },
+        "context": {
+          "currentTopic": "Speech clarification",
+          "summaryLine": "The user provided a single unclear utterance.",
+          "discussionPoints": [
+            "User uttered 'tut'.",
+            "Phonetic evidence is ambiguous."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I heard 'tut'. Did you mean 'to', 'two', or something else?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:20:20.703Z"
+  },
+  {
+    "sampleId": "0319",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0319.wav",
+    "speaker": "M03",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2270,
+    "groundTruth": "leak",
+    "asrTranscript": "Leak.",
+    "phoneticEvidence": {
+      "ipaSequence": "l iː k",
+      "tokenCount": 3,
+      "sampleDurationMs": 2270,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 310,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1173,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's input 'Leak' is brief and may be part of a larger sentence regarding a technical issue, physical symptom, or environmental observation."
+        },
+        "context": {
+          "currentTopic": "Identifying a leak",
+          "summaryLine": "The user reported a leak.",
+          "discussionPoints": [
+            "Speaker identified a leak in their immediate environment or physical condition."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you clarify what is leaking or where the leak is located?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 983,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is expressing a concern about a leak, which may require immediate attention or clarification regarding the source."
+        },
+        "context": {
+          "currentTopic": "Potential leak detected",
+          "summaryLine": "The user has reported a leak.",
+          "discussionPoints": [
+            "User reported a leak.",
+            "Urgency of the leak is unknown.",
+            "Location or nature of the leak remains unspecified."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0319-19:cand:1",
+            "rank": 1,
+            "text": "There is a leak.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.94
+          },
+          {
+            "id": "torgo-0319-19:cand:2",
+            "rank": 2,
+            "text": "Leak.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.86
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:20:29.655Z"
+  },
+  {
+    "sampleId": "0203",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0203.wav",
+    "speaker": "M03",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2100,
+    "groundTruth": "snoop",
+    "asrTranscript": "Snoop.",
+    "phoneticEvidence": {
+      "ipaSequence": "s n uː p",
+      "tokenCount": 4,
+      "sampleDurationMs": 2100,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 290,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1285,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The term 'Snoop' is ambiguous and likely a recognition error or a partial word, requiring clarification to identify the speaker's intent."
+        },
+        "context": {
+          "currentTopic": "Clarification of intended meaning",
+          "summaryLine": "The user said 'Snoop', which is unclear.",
+          "discussionPoints": [
+            "The speaker provided the single word 'Snoop'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what you meant by 'Snoop'?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 3213,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The term 'Snoop' is likely an incomplete or misinterpreted phonetic representation of an intended word or request."
+        },
+        "context": {
+          "currentTopic": "Communication clarification",
+          "summaryLine": "The user attempted to say a single word.",
+          "discussionPoints": [
+            "User spoke one word.",
+            "ASR interpreted the word as 'Snoop'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I heard 'Snoop'. Could you please repeat that or clarify what you meant?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:20:40.667Z"
+  },
+  {
+    "sampleId": "0421",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0421.wav",
+    "speaker": "M03",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 3100,
+    "groundTruth": "we have an excellent team",
+    "asrTranscript": "We have an excellent team.",
+    "phoneticEvidence": {
+      "ipaSequence": "w iː h æ v ɐ n ɛ k s ə l ə n t t iː m",
+      "tokenCount": 18,
+      "sampleDurationMs": 3100,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 397,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1146,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The utterance is complete and clear, so I am confirming the intended message."
+        },
+        "context": {
+          "currentTopic": "team quality",
+          "summaryLine": "The speaker stated that the team is excellent.",
+          "discussionPoints": [
+            "Speaker expressed approval of the team"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0421-21:cand:1",
+            "rank": 1,
+            "text": "We have an excellent team.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1167,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user made a clear statement about their team that should be confirmed."
+        },
+        "context": {
+          "currentTopic": "team evaluation",
+          "summaryLine": "The speaker is expressing a positive opinion about their team.",
+          "discussionPoints": [
+            "The user stated that their team is excellent."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0421-21:cand:1",
+            "rank": 1,
+            "text": "We have an excellent team.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:20:50.646Z"
+  },
+  {
+    "sampleIndex": 21,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0361.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleIndex": 22,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0400.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleIndex": 23,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M03\\Session2\\Wav\\0277.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleIndex": 24,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0175.wav",
+    "error": "Unauthorized Connection: Too many concurrent sessions"
+  },
+  {
+    "sampleId": "0064",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session1\\Wav\\0064.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2785,
+    "groundTruth": "bug",
+    "asrTranscript": "Bug.",
+    "phoneticEvidence": {
+      "ipaSequence": "b ɑ ɡ e",
+      "tokenCount": 4,
+      "sampleDurationMs": 2785,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 435,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1472,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The utterance 'Bug' is ambiguous and likely a transcription error or a partial thought; the speaker needs to clarify the intended message."
+        },
+        "context": {
+          "currentTopic": "Communication attempt",
+          "summaryLine": "The user said 'Bug' with low information content.",
+          "discussionPoints": [
+            "User provided a single word: 'Bug'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what you meant by 'Bug'? Are you trying to say something else, or referring to an issue?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1055,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The utterance 'Bug' is phonetically expanded and may refer to 'bogie', 'baggage', or simply a request regarding a physical object/problem."
+        },
+        "context": {
+          "currentTopic": "Identifying an issue or object",
+          "summaryLine": "The user is attempting to identify something.",
+          "discussionPoints": [
+            "User uttered a single word 'Bug'.",
+            "IPA evidence suggests a two-syllable word like 'bogie', 'buggy', or similar."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0064-26:cand:1",
+            "rank": 1,
+            "text": "Bug.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.79
+          },
+          {
+            "id": "torgo-0064-26:cand:2",
+            "rank": 2,
+            "text": "Buggy.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.65
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:21:10.638Z"
+  },
+  {
+    "sampleId": "0379",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0379.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2475,
+    "groundTruth": "knot",
+    "asrTranscript": "not",
+    "phoneticEvidence": {
+      "ipaSequence": "n ɑ t",
+      "tokenCount": 3,
+      "sampleDurationMs": 2475,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 309,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1112,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The utterance 'not' is a fragment that requires additional context to understand the speaker's intent."
+        },
+        "context": {
+          "currentTopic": "Negation or refusal",
+          "summaryLine": "The user said 'not'.",
+          "discussionPoints": [
+            "User stated 'not'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "You said 'not'. Could you please finish the sentence or tell me more?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1253,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The speaker uttered a single word 'not', which is insufficient to determine their intended meaning without additional context."
+        },
+        "context": {
+          "currentTopic": "Negation or incomplete statement",
+          "summaryLine": "The user said 'not'.",
+          "discussionPoints": [
+            "No previous conversation history available.",
+            "The utterance 'not' is a fragment.",
+            "Requires clarification to understand the intended meaning."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "You said 'not'. Could you please provide more information or clarify what you would like to express?"
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:21:19.909Z"
+  },
+  {
+    "sampleId": "0144",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0144.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 2520,
+    "groundTruth": "top",
+    "asrTranscript": "top.",
+    "phoneticEvidence": {
+      "ipaSequence": "t ɑ",
+      "tokenCount": 2,
+      "sampleDurationMs": 2520,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 309,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1273,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user said 'top', which is ambiguous; it could refer to a shirt, a location, or an object."
+        },
+        "context": {
+          "currentTopic": "Identifying object or location",
+          "summaryLine": "The user mentioned the word 'top'.",
+          "discussionPoints": [
+            "Speaker said 'top'.",
+            "Context is currently insufficient to determine if this refers to clothing, a shelf, or something else."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you clarify what you mean by 'top'? Are you referring to a piece of clothing, a shelf, or something else?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1539,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The input 'top' is ambiguous and likely incomplete; I am offering common interpretations for this utterance."
+        },
+        "context": {
+          "currentTopic": "Identifying an item or direction",
+          "summaryLine": "The user is attempting to communicate an object or location starting with the sound /t/.",
+          "discussionPoints": [
+            "Speaker uttered the sound 'top'.",
+            "Context is currently undefined.",
+            "Input is too brief to confirm if it refers to an object or location."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0144-28:cand:1",
+            "rank": 1,
+            "text": "Top.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.79
+          },
+          {
+            "id": "torgo-0144-28:cand:2",
+            "rank": 2,
+            "text": "Stop.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.51
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:21:29.831Z"
+  },
+  {
+    "sampleId": "0276",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0276.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 8625,
+    "groundTruth": "Some hotels are available nearby.",
+    "asrTranscript": "Nearby.",
+    "phoneticEvidence": {
+      "ipaSequence": "s æ m h oʊ t aʊ z ɑːɹ ɐ ɹ eɪ b əl n iː b aɪ",
+      "tokenCount": 18,
+      "sampleDurationMs": 8625,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 1234,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1105,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user is expressing a short, potentially incomplete thought that may require clarification."
+        },
+        "context": {
+          "currentTopic": "Identifying nearby locations or objects",
+          "summaryLine": "The user is making a brief statement about proximity.",
+          "discussionPoints": [
+            "User stated 'Nearby'."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "Could you please clarify what is nearby?"
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1226,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The acoustic evidence suggests a much longer utterance than the single word 'Nearby' captured by ASR."
+        },
+        "context": {
+          "currentTopic": "Communication of location",
+          "summaryLine": "The user provided a very short transcript compared to the phonetic evidence.",
+          "discussionPoints": [
+            "User stated 'Nearby'.",
+            "Phonetic evidence suggests a longer phrase involving 'Sam' or 'some' and 'house' or 'toward'.",
+            "Need to verify if the user meant a specific location."
+          ]
+        },
+        "suggestions": [],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": true,
+        "clarificationPrompt": "I heard something longer than 'nearby'. Could you please repeat that? I heard sounds like 'some' and 'house' or 'toward'."
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:21:46.715Z"
+  },
+  {
+    "sampleIndex": 29,
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0291.wav",
+    "error": "Suggestions endpoint failed (500): {\"error\":\"The suggestion request timed out. Please try again.\",\"code\":\"GEMINI_TIMEOUT\"}"
+  },
+  {
+    "sampleId": "0369",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session2\\Wav\\0369.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 8915,
+    "groundTruth": "I'm willing to experiment for the first time.",
+    "asrTranscript": "I'm ready to experiment for the first time.",
+    "phoneticEvidence": {
+      "ipaSequence": "k aɪ m m eː d i t k ɪ ɛ t b iː m ɪ n f ɜː ð f ɜː s t aɪ m",
+      "tokenCount": 26,
+      "sampleDurationMs": 8915,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 1200,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1167,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's statement 'I'm ready to experiment for the first time' is grammatically complete and intelligible."
+        },
+        "context": {
+          "currentTopic": "Starting an experiment",
+          "summaryLine": "The user indicated readiness to begin an experiment for the first time.",
+          "discussionPoints": [
+            "User readiness stated",
+            "First-time experiment intent"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0369-31:cand:1",
+            "rank": 1,
+            "text": "I'm ready to experiment for the first time.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 1
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 967,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The user's ASR is intelligible but sounds distinct from the phonetic evidence provided."
+        },
+        "context": {
+          "currentTopic": "Starting an activity or experiment",
+          "summaryLine": "The user expressed readiness to begin a first-time experiment.",
+          "discussionPoints": [
+            "User stated readiness to experiment",
+            "Mention of first time"
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0369-31:cand:1",
+            "rank": 1,
+            "text": "I'm ready to experiment for the first time.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.96
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:22:28.028Z"
+  },
+  {
+    "sampleId": "0101",
+    "wavPath": "C:\\Users\\seifa\\Downloads\\dysarthria\\Dysarthria and Non Dysarthria\\Dataset\\Male_Dysarthria\\M05\\Session1\\Wav\\0101.wav",
+    "speaker": "M05",
+    "isDysarthria": "Yes",
+    "gender": "Male",
+    "durationMs": 12465,
+    "groundTruth": "Grandfather likes to be modern in his language.",
+    "asrTranscript": "modern in his language.",
+    "phoneticEvidence": {
+      "ipaSequence": "ɡ r ɑ f ɑ e ɑ t t i v i m ɑ d ø i n h i d d e r ɛ ɡ y",
+      "tokenCount": 27,
+      "sampleDurationMs": 12465,
+      "truncated": false,
+      "source": "wav2vec2-lv-60-espeak-cv-ft-onnx-q8",
+      "confidenceNote": "Uncalibrated greedy CTC IPA tokens from wav2vec2-lv-60-espeak-cv-ft (q8); supplementary acoustic evidence only, not calibrated for dysarthric speech."
+    },
+    "phonemeInferenceMs": 1754,
+    "conditionA": {
+      "description": "ASR + identical context, without IPA",
+      "latencyMs": 1585,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The phrase 'modern in his language' is likely a fragment that requires reconstruction into a complete sentence based on communicative intent."
+        },
+        "context": {
+          "currentTopic": "Language style discussion",
+          "summaryLine": "The user is discussing linguistic style.",
+          "discussionPoints": [
+            "Speaker is describing someone's linguistic style as modern."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0101-32:cand:1",
+            "rank": 1,
+            "text": "He is modern in his language.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.95
+          }
+        ],
+        "uncertaintyLevel": "clear",
+        "requiresClarification": false
+      }
+    },
+    "conditionB": {
+      "description": "Same ASR + same context + IPA",
+      "latencyMs": 1543,
+      "output": {
+        "mode": "reconstruct",
+        "opportunity": {
+          "shouldSuggest": true,
+          "reason": "The ASR transcript 'modern in his language' is syntactically incomplete and likely contains misrecognized words based on the phonetic evidence provided."
+        },
+        "context": {
+          "currentTopic": "Discussing a person's communication style",
+          "summaryLine": "The user is attempting to describe someone's use of language.",
+          "discussionPoints": [
+            "Comment about the individual's language style.",
+            "Attempting to identify or describe the person's expression."
+          ]
+        },
+        "suggestions": [
+          {
+            "id": "torgo-0101-32:cand:1",
+            "rank": 1,
+            "text": "Modifying his language.",
+            "intentLabel": "Suggested reconstruction",
+            "candidateKind": "reconstruction",
+            "relevanceScore": 0.9
+          },
+          {
+            "id": "torgo-0101-32:cand:2",
+            "rank": 2,
+            "text": "Modern in his language.",
+            "intentLabel": "Alternative interpretation",
+            "candidateKind": "alternative",
+            "relevanceScore": 0.61
+          }
+        ],
+        "uncertaintyLevel": "uncertain",
+        "requiresClarification": false
+      }
+    },
+    "comparison": {
+      "transcriptIdentical": true,
+      "contextIdentical": true,
+      "ipaOnlyDifference": true
+    },
+    "completedAt": "2026-12-12T18:22:50.443Z"
+  }
+]
