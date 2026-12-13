@@ -1,18 +1,47 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
     --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    --nt-canvas: #f3f6fb;
+    --nt-surface: #ffffff;
+    --nt-surface-muted: #f8fafe;
+    --nt-border: #dce4ef;
+    --nt-text: #0b1b36;
+  }
+
+  .dark {
+    --nt-canvas: #060d1a;
+    --nt-surface: #0c172b;
+    --nt-surface-muted: #091223;
+    --nt-border: #1e3254;
+    --nt-text: #f1f5f9;
   }
 
   html {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    font-size: 16px;
+    background-color: var(--nt-canvas);
+    color: var(--nt-text);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--nt-canvas);
+    color: var(--nt-text);
+    line-height: 1.6;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   h1,
@@ -26,4 +55,58 @@
 .font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes nt-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.nt-progress-sweep {
+  animation: nt-sweep 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes nt-wave-bar {
+  0%,
+  100% {
+    transform: scaleY(0.5);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.nt-wave-bar {
+  animation: nt-wave-bar 1.05s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@keyframes nt-fade-slide {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.nt-section-enter {
+  animation: nt-fade-slide 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body {
+    transition: none;
+  }
+  .nt-progress-sweep,
+  .nt-wave-bar,
+  .nt-section-enter {
+    animation: none !important;
+  }
 }

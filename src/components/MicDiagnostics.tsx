@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { AlertCircle, CheckCircle2, Play } from "lucide-react";
 
 interface EnvironmentSnapshot {
@@ -78,7 +78,6 @@ function diagnoseFailure(
 }
 
 export function MicDiagnostics() {
-  const [env, setEnv] = useState<EnvironmentSnapshot | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [result, setResult] = useState<GetUserMediaCaptureResult | null>(null);
 
@@ -111,14 +110,8 @@ export function MicDiagnostics() {
       permissionQueryState,
     };
 
-    console.info("[NeuroTalk MicDiagnostics] Environment snapshot:", snapshot);
-    setEnv(snapshot);
     return snapshot;
   }, []);
-
-  useEffect(() => {
-    void refreshEnvironment();
-  }, [refreshEnvironment]);
 
   const runPermissionCheck = useCallback(async () => {
     setIsTesting(true);
@@ -185,22 +178,17 @@ export function MicDiagnostics() {
   }, [refreshEnvironment]);
 
   return (
-    <section
-      aria-labelledby="mic-diagnostics-heading"
-      className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
-    >
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
+    <div aria-labelledby="mic-diagnostics-heading" className="space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h2
+          <h3
             id="mic-diagnostics-heading"
-            className="text-base font-semibold text-slate-900"
+            className="text-base font-semibold text-[#0B1B36] dark:text-slate-100"
           >
-            Microphone Permission Diagnostics
-          </h2>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Inspects runtime context, iframe Permissions Policy, and actual{" "}
-            <code className="font-mono-tabular text-xs">getUserMedia()</code>{" "}
-            DOMException output
+            Microphone Setup Check
+          </h3>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5">
+            Verify browser permissions and audio input availability
           </p>
         </div>
 
@@ -208,102 +196,56 @@ export function MicDiagnostics() {
           type="button"
           onClick={() => void runPermissionCheck()}
           disabled={isTesting}
-          className="inline-flex items-center justify-center gap-2 min-h-11 px-4 py-2.5 rounded-lg text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center justify-center gap-2 min-h-12 px-5 py-2.5 rounded-xl text-base font-semibold text-white bg-[#0B1B36] hover:bg-[#13294B] dark:bg-[#2563EB] dark:hover:bg-[#3B82F6] disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-600 dark:disabled:text-slate-500 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Play className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>
-            {isTesting ? "Running check…" : "Test Microphone Permission"}
+            {isTesting ? "Checking microphone…" : "Test Microphone"}
           </span>
         </button>
       </div>
 
-      {env && (
-        <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3 text-sm">
-          <div>
-            <dt className="text-xs text-slate-500">window.isSecureContext</dt>
-            <dd className="font-mono-tabular text-slate-900 mt-0.5">
-              {String(env.isSecureContext)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-slate-500">Embedded in iframe</dt>
-            <dd className="font-mono-tabular text-slate-900 mt-0.5">
-              {String(env.inIframe)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-slate-500">navigator.mediaDevices</dt>
-            <dd className="font-mono-tabular text-slate-900 mt-0.5">
-              {env.hasMediaDevices ? "defined" : "undefined"} (getUserMedia:{" "}
-              {env.hasGetUserMedia ? "available" : "unavailable"})
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-slate-500">
-              permissions.query(microphone)
-            </dt>
-            <dd className="font-mono-tabular text-slate-900 mt-0.5">
-              {env.permissionQueryState}
-            </dd>
-          </div>
-          <div className="sm:col-span-2">
-            <dt className="text-xs text-slate-500">
-              Frame Permissions Policy (microphone)
-            </dt>
-            <dd className="font-mono-tabular text-slate-900 mt-0.5">
-              {env.permissionsPolicyAllowsMic}
-            </dd>
-          </div>
-        </dl>
-      )}
-
       {result && (
         <div
           role="status"
-          className={`rounded-lg border p-4 text-sm ${
+          className={`rounded-xl border p-4 text-base ${
             result.status === "success"
-              ? "bg-emerald-50 border-emerald-200 text-emerald-950"
-              : "bg-red-50 border-red-200 text-red-950"
+              ? "bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700/60 text-emerald-950 dark:text-emerald-100"
+              : "bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800/70 text-red-950 dark:text-red-100"
           }`}
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-3">
             {result.status === "success" ? (
               <CheckCircle2
-                className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5"
+                className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5"
                 aria-hidden="true"
               />
             ) : (
               <AlertCircle
-                className="w-5 h-5 text-red-700 shrink-0 mt-0.5"
+                className="w-5 h-5 text-red-700 dark:text-red-400 shrink-0 mt-0.5"
                 aria-hidden="true"
               />
             )}
-            <div className="min-w-0 space-y-1.5">
+            <div className="min-w-0 space-y-1">
               {result.status === "error" ? (
-                <>
-                  <p className="font-semibold">
-                    DOMException.name:{" "}
-                    <span className="font-mono-tabular">
-                      {result.errorName}
-                    </span>
-                  </p>
-                  <p>
-                    <span className="font-semibold">DOMException.message:</span>{" "}
-                    <span className="font-mono-tabular break-all">
-                      {result.errorMessage || "(empty string)"}
-                    </span>
-                  </p>
-                </>
+                <p className="font-semibold">
+                  {result.errorName}:{" "}
+                  <span className="font-normal">
+                    {result.errorMessage || "Microphone permission error"}
+                  </span>
+                </p>
               ) : (
                 <p className="font-semibold">
-                  getUserMedia() succeeded and immediately released tracks
+                  Microphone access succeeded and is ready for use
                 </p>
               )}
-              <p className="text-slate-800">{result.diagnosis}</p>
+              <p className="text-slate-800 dark:text-slate-200">
+                {result.diagnosis}
+              </p>
             </div>
           </div>
         </div>
       )}
-    </section>
+    </div>
   );
 }

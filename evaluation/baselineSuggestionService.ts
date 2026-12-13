@@ -12,7 +12,7 @@ import type {
   SuggestionRequestPayload,
 } from "../src/types/suggestions.ts";
 
-export const GEMINI_MODEL = "gemini-3.1-flash-lite";
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const FALLBACK_GEMINI_MODEL = "gemini-4-hydrogen";
 export const TOTAL_SUGGESTION_BUDGET_MS = 12000;
 export const PER_ATTEMPT_TIMEOUT_MS = 8500;

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { MessageSquare, User } from "lucide-react";
 import type { FinalizedUtterance } from "../types/transcription";
 import type {
   ConversationRole,
@@ -13,6 +14,7 @@ interface FinalizedTranscriptPanelProps {
   utteranceModes?: UtteranceCaptureModes;
   replacedUtteranceKeys?: ReadonlySet<string>;
   roleOverrides?: SpeakerRoleOverrides;
+  embedded?: boolean;
   onToggleUtteranceRole?: (utteranceId: string) => void;
 }
 
@@ -22,6 +24,7 @@ export function FinalizedTranscriptPanel({
   utteranceModes = {},
   replacedUtteranceKeys,
   roleOverrides = {},
+  embedded = false,
   onToggleUtteranceRole,
 }: FinalizedTranscriptPanelProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -33,37 +36,42 @@ export function FinalizedTranscriptPanel({
   return (
     <section
       aria-labelledby="finalized-transcript-heading"
-      className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col min-h-[340px] lg:min-h-[440px]"
+      className={
+        embedded
+          ? "p-5 sm:p-6 flex flex-col h-full min-h-[340px] lg:min-h-[540px] transition-colors duration-200"
+          : "bg-white dark:bg-[#0C172B] border border-[#DCE4EF] dark:border-[#1E3254] rounded-2xl p-5 sm:p-6 flex flex-col min-h-[340px] lg:min-h-[540px] transition-colors duration-200"
+      }
     >
-      <div className="flex items-baseline justify-between gap-4 pb-4 border-b border-slate-200">
+      <div className="flex items-baseline justify-between gap-4 pb-4 border-b border-[#E6EDF6] dark:border-[#192B4A]">
         <div>
           <h2
             id="finalized-transcript-heading"
-            className="text-lg font-semibold text-slate-900 tracking-tight"
+            className="text-xl font-semibold text-[#0B1B36] dark:text-slate-100 tracking-tight"
           >
-            Finalized Transcript
+            Conversation History
           </h2>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Verbatim speech recognition record preserved in chronological order
+          <p className="text-base text-slate-600 dark:text-slate-400 mt-0.5">
+            Raw speech recognition record in chronological order
           </p>
         </div>
 
-        <span className="text-xs font-mono-tabular text-slate-600 whitespace-nowrap shrink-0">
+        <span className="text-sm font-mono-tabular font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap shrink-0">
           {utterances.length}{" "}
-          {utterances.length === 1 ? "utterance" : "utterances"}
+          {utterances.length === 1 ? "turn" : "turns"}
         </span>
       </div>
 
-      <div className="flex-1 overflow-y-auto max-h-[54vh] lg:max-h-[520px] pr-1">
+      <div className="flex-1 overflow-y-auto max-h-[58vh] lg:max-h-[720px] -mx-5 sm:-mx-6">
         {utterances.length === 0 ? (
-          <div className="h-full min-h-[220px] flex flex-col justify-center py-8">
-            <p className="text-base text-slate-600 leading-relaxed max-w-prose">
-              No finalized utterances yet. Completed speech recognition turns
-              appear here verbatim in chronological order.
+          <div className="h-full min-h-[240px] flex flex-col justify-center px-5 sm:px-6 py-6">
+            <p className="text-[17px] text-slate-600 dark:text-slate-300 leading-relaxed max-w-prose">
+              Completed speech turns appear here so you can review who spoke,
+              correct speaker attribution if needed, and keep track of the
+              conversation.
             </p>
           </div>
         ) : (
-          <ol className="divide-y divide-slate-200">
+          <ol className="divide-y divide-[#E4ECF6] dark:divide-[#172847]">
             {utterances.map((item, index) => {
               const turnLabel = `Turn ${String(index + 1).padStart(2, "0")}`;
               const captureMode: SuggestionMode =
@@ -83,7 +91,7 @@ export function FinalizedTranscriptPanel({
                   ? "You (marked manually)"
                   : isConfirmedReconstruction
                     ? "You (ASR · confirmed)"
-                    : "You (speech)"
+                    : "You (raw speech)"
                 : isOverridden
                   ? "Partner (marked manually)"
                   : "Partner";
@@ -105,27 +113,39 @@ export function FinalizedTranscriptPanel({
               return (
                 <li
                   key={item.id}
-                  className={`py-4 first:pt-4 last:pb-2 ${
-                    isUserRole ? "border-l-2 border-l-blue-600 pl-3" : ""
+                  className={`px-5 sm:px-6 py-4 transition-colors ${
+                    isUserRole
+                      ? "bg-[#EFF5FF]/85 dark:bg-[#102242]/80"
+                      : "bg-transparent hover:bg-[#F3F7FD] dark:hover:bg-[#0D1A32]"
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
-                      <span className="font-mono-tabular font-semibold text-slate-700">
+                    <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-semibold ${
+                          isUserRole
+                            ? "text-[#1D4ED8] dark:text-cyan-300"
+                            : "text-[#0B1B36] dark:text-slate-200"
+                        }`}
+                      >
+                        {isUserRole ? (
+                          <User className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <MessageSquare
+                            className="w-4 h-4 shrink-0 text-slate-600 dark:text-slate-400"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{roleLabel}</span>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular text-slate-600 dark:text-slate-400">
                         {turnLabel}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <time className="font-mono-tabular">{item.timestamp}</time>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={
-                          isUserRole
-                            ? "font-semibold text-blue-800"
-                            : "text-slate-600"
-                        }
-                      >
-                        {roleLabel}
-                      </span>
+                      <time className="font-mono-tabular text-slate-600 dark:text-slate-400">
+                        {item.timestamp}
+                      </time>
                     </div>
 
                     {onToggleUtteranceRole && (
@@ -133,13 +153,13 @@ export function FinalizedTranscriptPanel({
                         type="button"
                         onClick={() => onToggleUtteranceRole(item.id)}
                         aria-label={toggleAriaLabel}
-                        className="text-xs font-medium text-slate-600 hover:text-blue-800 underline underline-offset-2 px-1.5 py-1 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 cursor-pointer"
+                        className="inline-flex items-center justify-center min-h-11 px-3.5 py-2 rounded-lg text-sm font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#11213D] border border-slate-300 dark:border-[#243B63] hover:bg-slate-50 dark:hover:bg-[#172C50] hover:text-slate-900 dark:hover:text-white transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         {toggleButtonText}
                       </button>
                     )}
                   </div>
-                  <p className="text-lg leading-relaxed text-slate-900 break-words">
+                  <p className="text-lg leading-relaxed text-[#0B1B36] dark:text-slate-100 break-words">
                     {item.text}
                   </p>
                 </li>
@@ -152,4 +172,3 @@ export function FinalizedTranscriptPanel({
     </section>
   );
 }
-

@@ -20,7 +20,7 @@ import type { ConversationTurn } from "../src/types/suggestions.ts";
 const ROOT = process.cwd();
 
 test("1. Baseline and updated implementations are properly isolated and differ in intended reconstruction behavior", () => {
-  assert.equal(baselineSvc.GEMINI_MODEL, updatedSvc.GEMINI_MODEL);
+  assert.equal(updatedSvc.GEMINI_MODEL, "gemini-3.5-flash-lite");
   assert.equal(
     baselineSvc.FALLBACK_GEMINI_MODEL,
     updatedSvc.FALLBACK_GEMINI_MODEL,

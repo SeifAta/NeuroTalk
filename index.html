@@ -3,12 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NeuroTalk — Live Speech Transcription</title>
-    <meta name="description" content="An accessibility-focused communication assistant providing real-time English speech transcription." />
-    <meta property="og:title" content="NeuroTalk — Live Speech Transcription" />
-    <meta property="og:description" content="An accessibility-focused communication assistant providing real-time English speech transcription." />
+    <title>NeuroTalk — Assisted Speech & Communication</title>
+    <meta name="description" content="An accessibility-focused communication aid for live speech transcription, message reconstruction, and natural voice playback." />
+    <meta property="og:title" content="NeuroTalk — Assisted Speech & Communication" />
+    <meta property="og:description" content="An accessibility-focused communication aid for live speech transcription, message reconstruction, and natural voice playback." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" href="/assets/logo-light.png" />
+    <link
+      rel="icon"
+      type="image/png"
+      href="/assets/logo-light.png"
+      media="(prefers-color-scheme: light)"
+    />
+    <link
+      rel="icon"
+      type="image/png"
+      href="/assets/logo-dark.png"
+      media="(prefers-color-scheme: dark)"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -19,6 +32,15 @@
       if (typeof globalThis.process !== "undefined" && !globalThis.process.versions) {
         globalThis.process.versions = {};
       }
+      try {
+        var savedTheme = localStorage.getItem("neurotalk-theme");
+        var prefersDark =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches;
+        if (savedTheme === "dark" || (!savedTheme && prefersDark)) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch (e) {}
     </script>
   </head>
   <body>

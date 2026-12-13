@@ -149,7 +149,6 @@ function createEmptyLiveContext(): LiveConversationContext {
     hasActivePartial: false,
     activePartialText: "",
     earlySignal: "none",
-    lastUpdatedTimestamp: null,
   };
 }
 
@@ -539,6 +538,7 @@ test("PTR.10 ListeningControls & SuggestionPanel render Push-to-Reconstruct stat
           text: "Water please.",
           intentLabel: "Suggested reconstruction",
           candidateKind: "reconstruction",
+          relevanceScore: 0.9,
         },
       ],
       selectedResponse: null,

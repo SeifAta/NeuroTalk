@@ -367,14 +367,14 @@ test("C.1.5 Multiple concurrent requests maintain independent cancellation signa
 // 2. Timeout allocation tests
 // ---------------------------------------------------------------------------
 
-test("C.2.1 Timeout constants match approved 12s / 8.5s / 3s / 250ms budget", () => {
-  assert.equal(TOTAL_SUGGESTION_BUDGET_MS, 12000);
-  assert.equal(PER_ATTEMPT_TIMEOUT_MS, 8500);
+test("C.2.1 Timeout constants match 20s / 10s / 3s / 250ms budget", () => {
+  assert.equal(TOTAL_SUGGESTION_BUDGET_MS, 20000);
+  assert.equal(PER_ATTEMPT_TIMEOUT_MS, 10000);
   assert.equal(MIN_RETRY_REMAINING_MS, 3000);
   assert.equal(RETRY_BACKOFF_MS, 250);
 });
 
-test("C.2.2 First attempt succeeds with 8.5s timeout allocation", async () => {
+test("C.2.2 First attempt succeeds with 10s timeout allocation", async () => {
   let seenTimeout = 0;
   let attempts = 0;
 
@@ -387,7 +387,7 @@ test("C.2.2 First attempt succeeds with 8.5s timeout allocation", async () => {
   });
 
   assert.equal(attempts, 1);
-  assert.equal(seenTimeout, 8500);
+  assert.equal(seenTimeout, 10000);
   assert.equal(result.suggestions.length, 3);
 });
 
@@ -415,7 +415,7 @@ test("C.2.3 Fast transient 503 retries after backoff when remaining budget >= MI
   assert.ok(timestamps[1] - timestamps[0] >= 50, "Retry must wait backoff before attempt 2");
 });
 
-test("C.2.4 Insufficient remaining budget (including backoff) or full attempt timeout prevents retry", async () => {
+test("C.2.4 Insufficient remaining budget prevents retry while Attempt 1 timeout falls back when budget allows", async () => {
   // Case A: fast failure, but remainingAfterAttempt - retryBackoffMs < minRetryRemainingMs
   let callsA = 0;
   await assert.rejects(
@@ -438,17 +438,36 @@ test("C.2.4 Insufficient remaining budget (including backoff) or full attempt ti
   );
   assert.equal(callsA, 1, "Must not retry when remaining budget minus backoff is below minRetryRemainingMs");
 
-  // Case B: attempt consumes its full attempt timeout even if larger total budget remains
-  let callsB = 0;
+  // Case B: Attempt 1 timeout falls back to FALLBACK_GEMINI_MODEL when sufficient budget remains
+  const modelsTried: string[] = [];
+  const recovered = await generateContextSuggestions("dummy-key", makeSamplePayload(), {
+    totalBudgetMs: 1000,
+    perAttemptTimeoutMs: 60,
+    minRetryRemainingMs: 100,
+    retryBackoffMs: 10,
+    invokeAttempt: async (payload, _timeoutMs, _signal, model) => {
+      modelsTried.push(model);
+      if (modelsTried.length === 1) {
+        await new Promise((r) => setTimeout(r, 80));
+        throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
+      }
+      return makeReadyApiResponse(payload.latestFinalUtterance.turnKey);
+    },
+  });
+  assert.deepEqual(modelsTried, [GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+  assert.equal(recovered.suggestions.length, 3);
+
+  // Case C: Attempt 1 timeout does NOT retry when remaining budget is below minRetryRemainingMs
+  let callsC = 0;
   await assert.rejects(
     () =>
       generateContextSuggestions("dummy-key", makeSamplePayload(), {
-        totalBudgetMs: 1000,
+        totalBudgetMs: 120,
         perAttemptTimeoutMs: 60,
         minRetryRemainingMs: 100,
         retryBackoffMs: 10,
         invokeAttempt: async () => {
-          callsB += 1;
+          callsC += 1;
           await new Promise((r) => setTimeout(r, 80));
           throw new SuggestionServiceError("GEMINI_SERVICE_UNAVAILABLE", 503, "Busy");
         },
@@ -456,7 +475,7 @@ test("C.2.4 Insufficient remaining budget (including backoff) or full attempt ti
     (err: unknown) =>
       err instanceof SuggestionServiceError && err.code === "GEMINI_TIMEOUT",
   );
-  assert.equal(callsB, 1, "Attempt that consumed its full timeout must not retry");
+  assert.equal(callsC, 1, "Attempt timeout with insufficient remaining budget must not retry");
 });
 
 test("C.2.5 Total request duration stays bounded by totalBudgetMs across retry", async () => {
@@ -720,7 +739,7 @@ test("C.4.3 Composite greeting inquiries suppress trailing status replies withou
 });
 
 test("C.5.1 Error classification precedence: 404 is GEMINI_MODEL_NOT_FOUND, 503 with 'timeout' stays GEMINI_SERVICE_UNAVAILABLE, and 429 stays GEMINI_RATE_LIMITED", () => {
-  assert.equal(GEMINI_MODEL, "gemini-3.1-flash-lite");
+  assert.equal(GEMINI_MODEL, "gemini-3.5-flash-lite");
   assert.equal(FALLBACK_GEMINI_MODEL, "gemini-4-hydrogen");
 
   const notFound = mapProviderException({
@@ -762,7 +781,7 @@ test("C.5.2 Request config construction sets schema and ThinkingLevel.LOW only o
   const payload = makeSamplePayload("Did you enjoy your time?");
 
   const primaryCfg = buildGeminiRequestConfig(payload, GEMINI_MODEL, controller.signal);
-  assert.equal(primaryCfg.model, "gemini-3.1-flash-lite");
+  assert.equal(primaryCfg.model, "gemini-3.5-flash-lite");
   assert.equal(primaryCfg.config.responseMimeType, "application/json");
   assert.ok(primaryCfg.config.responseSchema);
   assert.match(primaryCfg.config.systemInstruction, /NeuroTalk/);

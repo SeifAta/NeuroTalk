@@ -15,6 +15,12 @@ import {
   validatePcm16Audio,
   type PhonemeService,
 } from "./server/phonemeService.ts";
+import {
+  getSharedWellknownDiscoveryService,
+  validateDiscoverToolsPayload,
+  WellknownDiscoveryService,
+  WellknownServiceError,
+} from "./server/wellknownService.ts";
 import { SERVER_BOOT_ID, SERVER_STARTED_AT } from "./server/versionInfo.ts";
 import type {
   ConversationContextSummary,
@@ -797,6 +803,7 @@ export function toProxySafeSuggestionErrorStatus(status: number): number {
 export interface CreateApiAppOptions {
   suggestionGenerator?: typeof generateContextSuggestions;
   phonemeService?: PhonemeService;
+  wellknownService?: WellknownDiscoveryService;
 }
 
 export function createApiApp(options?: CreateApiAppOptions): express.Express {
@@ -804,6 +811,8 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
     options?.suggestionGenerator ?? generateContextSuggestions;
   const resolvePhonemeService = () =>
     options?.phonemeService ?? getSharedPhonemeService();
+  const resolveWellknownService = () =>
+    options?.wellknownService ?? getSharedWellknownDiscoveryService();
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "100kb" }));
@@ -1247,6 +1256,101 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
       res.status(responseStatus).json({
         error: classified.userMessage,
         code: classified.code,
+      });
+    } finally {
+      cleanupDisconnectListeners();
+    }
+  });
+
+  app.post("/api/discover-tools", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+
+    const validation = validateDiscoverToolsPayload(req.body);
+    if (!validation.ok) {
+      res.status(validation.status).json({
+        error: validation.error,
+        code: validation.code,
+      });
+      return;
+    }
+
+    const abortController = new AbortController();
+    let responseCompleted = false;
+
+    const cleanupDisconnectListeners = () => {
+      res.off("finish", onResponseFinish);
+      res.off("close", onResponseClose);
+      req.off("aborted", onRequestAborted);
+    };
+
+    const abortIfIncomplete = () => {
+      if (
+        responseCompleted ||
+        res.writableFinished ||
+        res.writableEnded ||
+        abortController.signal.aborted
+      ) {
+        return;
+      }
+      abortController.abort(new Error("Client disconnected"));
+    };
+
+    function onResponseFinish() {
+      responseCompleted = true;
+      cleanupDisconnectListeners();
+    }
+
+    function onResponseClose() {
+      abortIfIncomplete();
+      cleanupDisconnectListeners();
+    }
+
+    function onRequestAborted() {
+      abortIfIncomplete();
+      cleanupDisconnectListeners();
+    }
+
+    res.once("finish", onResponseFinish);
+    res.once("close", onResponseClose);
+    req.once("aborted", onRequestAborted);
+
+    try {
+      const result = await resolveWellknownService().discoverTools(
+        validation.value,
+        abortController.signal,
+      );
+
+      if (
+        abortController.signal.aborted ||
+        res.destroyed ||
+        res.writableEnded
+      ) {
+        return;
+      }
+
+      responseCompleted = true;
+      cleanupDisconnectListeners();
+      res.json(result);
+    } catch (error) {
+      if (res.headersSent || res.writableEnded || res.destroyed) {
+        return;
+      }
+
+      responseCompleted = true;
+      cleanupDisconnectListeners();
+
+      if (error instanceof WellknownServiceError) {
+        const responseStatus = toProxySafeSuggestionErrorStatus(error.status);
+        res.status(responseStatus).json({
+          error: error.message,
+          code: error.code,
+        });
+        return;
+      }
+
+      res.status(500).json({
+        error: "Unable to complete Wellknown tool discovery right now.",
+        code: "WELLKNOWN_DISCOVERY_FAILED",
       });
     } finally {
       cleanupDisconnectListeners();

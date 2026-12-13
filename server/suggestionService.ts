@@ -12,10 +12,10 @@ import type {
   SuggestionRequestPayload,
 } from "../src/types/suggestions.ts";
 
-export const GEMINI_MODEL = "gemini-3.1-flash-lite";
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const FALLBACK_GEMINI_MODEL = "gemini-4-hydrogen";
-export const TOTAL_SUGGESTION_BUDGET_MS = 12000;
-export const PER_ATTEMPT_TIMEOUT_MS = 8500;
+export const TOTAL_SUGGESTION_BUDGET_MS = 20000;
+export const PER_ATTEMPT_TIMEOUT_MS = 10000;
 export const MIN_RETRY_REMAINING_MS = 3000;
 export const RETRY_BACKOFF_MS = 250;
 const REQUIRED_CANDIDATE_COUNT = 3;
@@ -1766,7 +1766,8 @@ export function buildGeminiRequestConfig(
         ? "- User explicitly requested reconstruction now: set opportunity.shouldSuggest = true with a 1-sentence reason."
         : [
             "- Evaluate short meaningful utterances too (e.g., 'Want water', 'Water please', 'Need help', 'Pain left', or short replies like 'I see') -> set opportunity.shouldSuggest = true.",
-            "- Set opportunity.shouldSuggest = false ONLY for pure hesitation/noise with no communicative intent.",
+            "- Incomplete or cut-off speech fragments with missing words (e.g., 'I need the', 'Please bring me') still represent attempted communication -> set opportunity.shouldSuggest = true, requiresClarification = true, clarificationPrompt = brief question asking what was meant, and candidates = [].",
+            "- Set opportunity.shouldSuggest = false ONLY for pure hesitation/noise with no communicative intent (e.g., 'um', 'uh', 'hmm').",
           ].join("\n"),
       "",
       "STEP 2 — Minimal, Acoustic-Constrained Reconstruction & Context Non-Override:",
@@ -2028,13 +2029,14 @@ export async function generateContextSuggestions(
 
       const isRetryable =
         attempt < maxAttempts &&
-        !consumedFullAttemptTimeout &&
         budgetAfterBackoff >= minRetryRemainingMs &&
-        (mapped.code === "GEMINI_EMPTY_RESPONSE" ||
-          mapped.code === "GEMINI_MALFORMED_RESPONSE" ||
-          mapped.code === "GEMINI_INCOMPLETE_CANDIDATES" ||
-          mapped.code === "GEMINI_SERVICE_UNAVAILABLE" ||
-          mapped.code === "GEMINI_NETWORK_ERROR");
+        (mapped.code === "GEMINI_TIMEOUT" ||
+          (!consumedFullAttemptTimeout &&
+            (mapped.code === "GEMINI_EMPTY_RESPONSE" ||
+              mapped.code === "GEMINI_MALFORMED_RESPONSE" ||
+              mapped.code === "GEMINI_INCOMPLETE_CANDIDATES" ||
+              mapped.code === "GEMINI_SERVICE_UNAVAILABLE" ||
+              mapped.code === "GEMINI_NETWORK_ERROR")));
 
       logSuggestionFailure(
         "invokeGeminiOnce",

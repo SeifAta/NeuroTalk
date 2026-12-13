@@ -344,7 +344,7 @@ export async function fetchSuggestionsFromServer({
   const timeoutId = setTimeout(() => {
     timedOut = true;
     timeoutController.abort();
-  }, 20000);
+  }, 25000);
   const onParentAbort = () => timeoutController.abort();
   if (signal?.aborted) {
     clearTimeout(timeoutId);
@@ -1446,7 +1446,6 @@ export function useResponseSuggestions({
             contentType,
           });
           activeRequestTurnKeyRef.current = null;
-        activeRequestSignatureRef.current = null;
           activeRequestSignatureRef.current = null;
           errorRef.current = parsedResult.error;
           suggestionsRef.current = [];
@@ -1563,6 +1562,7 @@ export function useResponseSuggestions({
           return;
         }
         activeRequestTurnKeyRef.current = null;
+        activeRequestSignatureRef.current = null;
         const networkError: SuggestionError = {
           code: "NETWORK_ERROR",
           message:
