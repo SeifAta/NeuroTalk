@@ -1,6 +1,15 @@
+
 # NeuroTalk
 
-An AI-powered **assisted conversation and speech-reconstruction studio** designed to help people with dysarthria communicate with less effort while keeping complete control over what they say.
+<p align="center">
+  <img src="./assets/neurotalk-banner.jpeg" alt="NeuroTalk — AI-powered assisted conversation and speech reconstruction" width="100%">
+</p>
+
+<p align="center">
+  <strong>An AI-powered assisted conversation and speech-reconstruction studio</strong>
+  <br>
+  Helping people with dysarthria communicate with less effort while keeping complete control over what they say.
+</p>
 
 > **Non-Clinical Disclaimer**: NeuroTalk is an assistive communication aid prototype. It is **not** a medical diagnostic tool, speech therapy intervention, clinically validated device, or replacement for professional care.
 
@@ -34,25 +43,25 @@ Conventional speech recognition often misrecognizes dysarthric speech, breaks mi
 
 ## Architecture
 
-```
+```text
 Microphone (16 kHz PCM16 AudioWorklet)
-   │
-   ├──▶ AssemblyAI Universal Streaming v3 (short-lived token via POST /api/streaming-token)
-   │         │ (verbatim transcript + word timings & confidences)
-   │         ▼
-   │    Continuation Buffer & Local Opportunity Gate (src/utils/transcriptProcessing.ts)
-   │         │
-   │         ▼
-   │    POST /api/suggestions ──▶ Reconstruction Engine B (Gemini 3.5 Flash Lite / 4 Hydrogen)
-   │         │                      + 50/50 Hybrid Acoustic Fit & Negation Guardrails
-   │         ▼
-   │    SuggestionPanel + draftGuard (User Select / Edit / Confirm Gate)
-   │         │ (confirmed user turn)
-   │         ▼
-   └──▶ Kokoro-82M Browser Web Worker (WebGPU / WASM / SpeechSynthesis) ──▶ Audio Output
+  │
+  ├──▶ AssemblyAI Universal Streaming v3 (short-lived token via POST /api/streaming-token)
+  │         │ (verbatim transcript + word timings & confidences)
+  │         ▼
+  │    Continuation Buffer & Local Opportunity Gate (src/utils/transcriptProcessing.ts)
+  │         │
+  │         ▼
+  │    POST /api/suggestions ──▶ Reconstruction Engine B (Gemini 3.5 Flash Lite / 4 Hydrogen)
+  │         │                      + 50/50 Hybrid Acoustic Fit & Negation Guardrails
+  │         ▼
+  │    SuggestionPanel + draftGuard (User Select / Edit / Confirm Gate)
+  │         │ (confirmed user turn)
+  │         ▼
+  └──▶ Kokoro-82M Browser Web Worker (WebGPU / WASM / SpeechSynthesis) ──▶ Audio Output
 
 Settings > Developer & Integrations (Independent, Collapsed by Default)
-   └──▶ POST /api/discover-tools ──▶ https://wellknown.network/api/v1 (Search / Agent / Status / Resolve)
+  └──▶ POST /api/discover-tools ──▶ https://wellknown.network/api/v1 (Search / Agent / Status / Resolve)
 ```
 
 > **Processing Boundary**: TTS synthesis runs locally inside your browser; speech recognition (`AssemblyAI`) and message reconstruction (`Gemini`) require external API calls routed/authenticated via the Express backend.
@@ -75,17 +84,20 @@ Settings > Developer & Integrations (Independent, Collapsed by Default)
 ## Local Setup & Development
 
 ### Prerequisites
+
 - Node.js (v20+ recommended; tested on Node v22)
 - An **AssemblyAI API key** (with streaming access)
 - A **Google Gemini API key**
 - A modern Chromium/Edge/Firefox browser with microphone access (WebGPU optional; falls back automatically to WASM or browser `SpeechSynthesis`)
 
 ### 1. Install Dependencies
+
 ```bash
 npm install
 ```
 
 ### 2. Configure Environment Variables
+
 Copy `.env.example` to `.env` and populate your keys (never commit `.env`):
 
 ```env
@@ -94,15 +106,19 @@ GEMINI_API_KEY=
 ```
 
 Optional runtime port override:
+
 - `PORT` (defaults to `3000`)
 
 ### 3. Run Development Server
+
 ```bash
 npm run dev
 ```
+
 The Express + Vite middleware server listens on `http://localhost:3000`.
 
 ### 4. Type-Check & Production Build
+
 ```bash
 npm run lint    # runs tsc --noEmit
 npm run build   # builds Vite frontend into dist/
@@ -120,6 +136,7 @@ npx tsx --test tests/*.test.ts
 ```
 
 ### Verified Test Status
+
 - `npm run lint` (`tsc --noEmit`): **0 errors**.
 - `npx tsx --test tests/*.test.ts`: **169/170 tests passed**.
 - **Note on the 1 failing test**: `3C-2.1` (`tests/milestone3c2-phonetic-integration.test.ts`) timed out (`HTTP 504`) during cold Hugging Face download/warmup of the optional legacy `wav2vec2` phoneme worker. That endpoint (`/api/phonemes`) is retained on disk for offline research but is **not** called at startup or during live MVP reconstruction (verified in `tests/mvp-no-ipa-reconstruction.test.ts`).
@@ -129,6 +146,7 @@ npx tsx --test tests/*.test.ts
 ## Evaluation & Current Limitations
 
 ### TORGO Evaluations
+
 1. **Exploratory A/B Pilot (`evaluation/results/pilot-summary-2026-12-12T18-22-50-445Z.json`)**:
    - **Dataset**: 32 TORGO recordings across 4 dysarthric speakers (`F01`, `F03`, `M03`, `M05`); 24 completed (`8` excluded failures), `89` reference words.
    - **ASR Baseline**: AssemblyAI baseline corpus WER **32.58%**.
@@ -138,6 +156,7 @@ npx tsx --test tests/*.test.ts
    - These are exploratory benchmarks from a small sample—not clinical validation—and a full post-Engine-B multi-repetition artifact has not yet been saved under `evaluation/results/`.
 
 ### Known Limitations
+
 - Live microphone capture and Kokoro WebGPU/WASM audio playback depend on browser permissions and local hardware; verify them on the target machine before demonstrations.
 - No formal clinical trial or user study with dysarthric speakers or older adults has been conducted yet.
 
@@ -146,6 +165,7 @@ npx tsx --test tests/*.test.ts
 ## Wellknown Integration
 
 NeuroTalk integrates Wellknown's anonymous public API (`https://wellknown.network/api/v1`) via `POST /api/discover-tools` (`server/wellknownService.ts`):
+
 - Accessible inside **Settings → Developer & Integrations** (collapsed by default so assistive users have a calm main interface).
 - Supports 6 speech/language discovery presets plus keyword search (`max 5` deduplicated results).
 - Enriches top results with `/agents/{id}`, `/status`, and optional `/resolve` calls while strictly separating **Publisher declared**, **Wellknown derived**, **Wellknown observed** reachability, and publisher ownership verification.
