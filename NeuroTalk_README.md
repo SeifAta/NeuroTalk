@@ -169,7 +169,3 @@ NeuroTalk integrates Wellknown's anonymous public API (`https://wellknown.networ
 3. Add optional user-specific vocabulary/phrase adaptation while keeping the mandatory user confirmation gate.
 
 ---
-
-## License
-
-`[LICENSE PLACEHOLDER — Add repository license before public distribution, e.g., MIT or Apache-2.0]`
